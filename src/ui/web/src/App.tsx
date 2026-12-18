@@ -1,469 +1,650 @@
-import { useEffect, useMemo, useState } from 'react';
-import { ClipInspector } from './components/ClipInspector.js';
-import { DetailPane } from './components/DetailPane.js';
-import { DocTimeline } from './components/DocTimeline.js';
-import { AddCaptionsForm } from './components/forms/AddCaptionsForm.js';
-import { AddTextForm } from './components/forms/AddTextForm.js';
-import { AddTitleCardForm } from './components/forms/AddTitleCardForm.js';
-import { ChromaKeyForm } from './components/forms/ChromaKeyForm.js';
-import { ConcatForm } from './components/forms/ConcatForm.js';
-import { HighlightReelForm } from './components/forms/HighlightReelForm.js';
-import { RenderForm } from './components/forms/RenderForm.js';
-import { SilenceRemoveForm } from './components/forms/SilenceRemoveForm.js';
-import { SplitForm } from './components/forms/SplitForm.js';
-import { TransitionForm } from './components/forms/TransitionForm.js';
-import { TrimForm } from './components/forms/TrimForm.js';
-import { Header } from './components/Header.js';
-import { ImportZone } from './components/ImportZone.js';
-import { OpList } from './components/OpList.js';
-import { Timeline } from './components/Timeline.js';
-import { type TimelineNotice, TimelineTabs } from './components/TimelineTabs.js';
-import { ToolPickerModal } from './components/ToolPickerModal.js';
+import {
+  type ChangeEvent,
+  type DragEvent,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { PromptPanel, type PromptTurn } from './components/PromptPanel.js';
 import { Viewer } from './components/Viewer.js';
-import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts.js';
 import { useSession } from './hooks/useSession.js';
-import { useSessionSafety } from './hooks/useSessionSafety.js';
 import { useTimeline } from './hooks/useTimeline.js';
 import { useTimelines } from './hooks/useTimelines.js';
-import { bottomVideos, findClip, mediaNames, nextClipOnTrack } from './lib/composition.js';
-import { MAIN_TIMELINE, nextShortId, withTimeline } from './lib/timelines.js';
-import { applyTimelineVerbs, type Verb } from './lib/verbs.js';
+import { mediaNames } from './lib/composition.js';
+import { MAIN_TIMELINE, withTimeline } from './lib/timelines.js';
+import { applyTimelineVerbs } from './lib/verbs.js';
 
-/** A short `POST /api/timelines/export` rendered, or why it couldn't. */
-type ExportedShort =
-  | {
-      timeline: string;
-      output: string;
-      loudness?: { outputLufs: number | null };
-      warnings?: string[];
-    }
-  | { timeline: string; error: string };
+function fileLabel(pathOrName: string): string {
+  const parts = pathOrName.split(/[/\\]/);
+  return parts[parts.length - 1] || pathOrName;
+}
+
+function isImageName(name: string): boolean {
+  return /\.(jpe?g|png|webp|gif|bmp)$/i.test(name);
+}
+
+function formatSec(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = (sec % 60).toFixed(1).padStart(4, '0');
+  return `${m}:${s}`;
+}
+
+function aspectLabel(width: number, height: number): string {
+  if (width === height) return '1:1';
+  if (Math.abs(width / height - 9 / 16) < 0.05) return '9:16';
+  if (Math.abs(width / height - 16 / 9) < 0.05) return '16:9';
+  if (Math.abs(width / height - 4 / 5) < 0.05) return '4:5';
+  return `${width}×${height}`;
+}
 
 export function App() {
-  const { session, loading, error, refresh } = useSession();
-  const {
-    timelines,
-    current: timeline,
-    select: selectTimeline,
-    refresh: refreshTimelines,
-  } = useTimelines();
-  const { composition, missing, refresh: refreshTimeline } = useTimeline(timeline);
-  const safety = useSessionSafety();
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const { session, refresh: refreshSession } = useSession();
+  const { timelines, current: timeline, select: selectTimeline } = useTimelines();
+  const { composition, refresh: refreshTimeline } = useTimeline(timeline);
+
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [playheadSec, setPlayheadSec] = useState(0);
-  const [pickerOpen, setPickerOpen] = useState(false);
-  const [activeTool, setActiveTool] = useState<string | null>(null);
-  const [safetyError, setSafetyError] = useState<string | null>(null);
-  const [verbBusy, setVerbBusy] = useState(false);
-  const [verbError, setVerbError] = useState<string | null>(null);
-  const [exportingAll, setExportingAll] = useState(false);
-  const [notice, setNotice] = useState<TimelineNotice | null>(null);
+  const [previewPlaying, setPreviewPlaying] = useState(false);
+  const [turns, setTurns] = useState<PromptTurn[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [exportedOpId, setExportedOpId] = useState<string | null>(null);
+  const [stageMode, setStageMode] = useState<'play' | 'preview' | 'rendered'>('play');
+  const [videoError, setVideoError] = useState<string | null>(null);
+  const [bannerError, setBannerError] = useState<string | null>(null);
+  const [geminiConfigured, setGeminiConfigured] = useState<boolean | null>(null);
+  const [historyState, setHistoryState] = useState<{ canUndo: boolean; canRedo: boolean }>({
+    canUndo: false,
+    canRedo: false,
+  });
+  const [showAllClips, setShowAllClips] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const prevClipIdsRef = useRef<Set<string>>(new Set());
 
-  const selectedEntry =
-    selectedId === null ? null : (session.entries.find((e) => e.id === selectedId) ?? null);
-  const selected = selectedClipId === null ? null : findClip(composition, selectedClipId);
-  const names = useMemo(() => mediaNames(session.entries), [session.entries]);
-  const primaryId = selected?.clip.kind === 'media' ? selected.clip.mediaId : null;
-  const cameras = useMemo(
-    () => (primaryId ? bottomVideos(session.entries, primaryId) : []),
-    [session.entries, primaryId],
-  );
-  const freeShortId = nextShortId(timelines.map((t) => t.id));
-
-  // Each timeline has its own clips and length, so switching starts clean.
-  function openTimeline(id: string) {
-    selectTimeline(id);
-    setSelectedClipId(null);
-    setPlayheadSec(0);
-    setVerbError(null);
-  }
-
-  // A short deleted elsewhere (the agent, another tab) falls back to main.
   useEffect(() => {
-    if (missing && timeline !== MAIN_TIMELINE) {
-      selectTimeline(MAIN_TIMELINE);
-      setSelectedClipId(null);
-      setPlayheadSec(0);
-    }
-  }, [missing, timeline, selectTimeline]);
-
-  // Selecting an op and selecting a doc-clip are mutually exclusive — each owns
-  // the inspector pane, so picking one clears the other.
-  function selectOp(id: string) {
-    setSelectedId(id);
-    setSelectedClipId(null);
-    setActiveTool(null);
-  }
-  function selectClip(clipId: string | null) {
-    setSelectedClipId(clipId);
-    setSelectedId(null);
-    setActiveTool(null);
-    setVerbError(null);
-  }
-
-  /** Resolves to the number of ops applied, or null if the edit failed. */
-  async function handleApplyVerbs(verbs: Verb[]): Promise<number | null> {
-    setVerbBusy(true);
-    setVerbError(null);
-    try {
-      const { applied } = await applyTimelineVerbs(verbs, timeline);
-      await Promise.all([refreshTimeline(), refresh()]);
-      return applied;
-    } catch (err) {
-      setVerbError(err instanceof Error ? err.message : String(err));
-      return null;
-    } finally {
-      setVerbBusy(false);
-    }
-  }
-
-  /** Return errors to the short controls so they stay visible beside the selection. */
-  async function handleMakeShort(id: string, verb: Verb): Promise<string | null> {
-    setVerbBusy(true);
-    setVerbError(null);
-    try {
-      const { warnings } = await applyTimelineVerbs([verb], id);
-      await Promise.all([refreshTimelines(), refresh()]);
-      openTimeline(id);
-      setNotice({
-        kind: warnings.length > 0 ? 'warn' : 'info',
-        lines: [`Made ${id}.`, ...warnings],
+    fetch('/api/prompt/status')
+      .then((r) => (r.ok ? (r.json() as Promise<{ geminiConfigured?: boolean }>) : null))
+      .then((data) => {
+        if (data && typeof data.geminiConfigured === 'boolean') {
+          setGeminiConfigured(data.geminiConfigured);
+        }
+      })
+      .catch(() => {
+        // Ignore status check failures on offline/static views.
       });
-      return null;
-    } catch (err) {
-      return err instanceof Error ? err.message : String(err);
-    } finally {
-      setVerbBusy(false);
-    }
-  }
+  }, []);
 
-  async function handleDeleteTimeline(id: string): Promise<void> {
-    if (
-      !window.confirm(
-        `Delete the short "${id}"? Its edits and undo history go with it; files you exported stay.`,
-      )
-    ) {
+  const names = useMemo(() => mediaNames(session.entries), [session.entries]);
+
+  useEffect(() => {
+    fetch(withTimeline('/api/timeline/history', timeline))
+      .then((r) => (r.ok ? (r.json() as Promise<{ canUndo: boolean; canRedo: boolean }>) : null))
+      .then((data) => {
+        if (data) setHistoryState(data);
+      })
+      .catch(() => {
+        // Ignore history poll failures.
+      });
+  }, [timeline, composition.rev]);
+
+  const mediaClips = useMemo(
+    () => composition.tracks.flatMap((t) => t.clips.filter((c) => c.kind === 'media')),
+    [composition],
+  );
+
+  // Keep selectedClipId valid and auto-select newly added clips.
+  useEffect(() => {
+    const currentIds = new Set(mediaClips.map((c) => c.id));
+    const newlyAdded = mediaClips.find((c) => !prevClipIdsRef.current.has(c.id));
+    prevClipIdsRef.current = currentIds;
+
+    if (newlyAdded) {
+      setSelectedClipId(newlyAdded.id);
+      setPlayheadSec(newlyAdded.startSec);
+      setVideoError(null);
       return;
     }
-    setSafetyError(null);
-    try {
-      const res = await fetch(`/api/timelines/${encodeURIComponent(id)}`, { method: 'DELETE' });
-      if (!res.ok) {
-        const json = (await res.json().catch(() => ({}))) as { error?: string };
-        throw new Error(json.error ?? `HTTP ${res.status}`);
-      }
-      await refreshTimelines();
-      if (id === timeline) openTimeline(MAIN_TIMELINE);
-    } catch (err) {
-      setSafetyError(`Delete failed: ${err instanceof Error ? err.message : String(err)}`);
+    if (selectedClipId && currentIds.has(selectedClipId)) {
+      return;
     }
-  }
+    setSelectedClipId(mediaClips[0]?.id ?? null);
+  }, [mediaClips, selectedClipId]);
 
-  async function handleExportAll(): Promise<void> {
-    setExportingAll(true);
-    setSafetyError(null);
-    setNotice(null);
-    try {
-      const res = await fetch('/api/timelines/export', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: '{}',
+  const activeClip = useMemo(
+    () => mediaClips.find((c) => c.id === selectedClipId) ?? mediaClips[0] ?? null,
+    [mediaClips, selectedClipId],
+  );
+
+  const activeClipLabel = activeClip
+    ? fileLabel(names.get(activeClip.mediaId) ?? activeClip.id)
+    : '';
+  const activeClipIsImage = activeClip ? isImageName(activeClipLabel) : false;
+
+  const totalDuration = useMemo(() => {
+    let max = 0;
+    for (const track of composition.tracks) {
+      for (const clip of track.clips) {
+        const dur =
+          clip.kind === 'media'
+            ? clip.sourceOutSec - clip.sourceInSec
+            : clip.durationSec;
+        max = Math.max(max, clip.startSec + dur);
+      }
+    }
+    return max;
+  }, [composition]);
+
+  useEffect(() => {
+    if (!previewPlaying || stageMode !== 'preview' || totalDuration <= 0) {
+      return;
+    }
+    const timer = setInterval(() => {
+      setPlayheadSec((prev) => {
+        const next = prev + 0.5;
+        if (next >= totalDuration) {
+          setPreviewPlaying(false);
+          return 0;
+        }
+        return next;
       });
+    }, 500);
+    return () => clearInterval(timer);
+  }, [previewPlaying, stageMode, totalDuration]);
+
+  async function uploadAndAddFiles(files: FileList | File[]): Promise<void> {
+    const list = Array.from(files);
+    if (list.length === 0) return;
+    setUploading(true);
+    setBannerError(null);
+    setVideoError(null);
+    try {
+      const form = new FormData();
+      for (const file of list) {
+        form.append('files', file);
+      }
+      const res = await fetch('/api/import', { method: 'POST', body: form });
       const json = (await res.json()) as {
-        dir?: string;
-        exported?: ExportedShort[];
+        imported?: Array<{ path: string; originalName: string }>;
         error?: string;
       };
-      if (!res.ok || !json.exported) throw new Error(json.error ?? `HTTP ${res.status}`);
-      await refresh(); // each short now shows in Outputs
-      const saved = json.exported.flatMap((e) =>
-        'error' in e
-          ? []
-          : [
-              e.loudness?.outputLufs != null
-                ? `${e.timeline} (${e.loudness.outputLufs.toFixed(1)} LUFS)`
-                : e.timeline,
-            ],
-      );
-      const failed = json.exported.flatMap((e) =>
-        'error' in e ? [`${e.timeline} didn't render: ${e.error}`] : [],
-      );
-      const warned = json.exported.flatMap((e) =>
-        'error' in e ? [] : (e.warnings ?? []).map((w) => `${e.timeline}: ${w}`),
-      );
-      setNotice({
-        kind: failed.length > 0 || warned.length > 0 ? 'warn' : 'info',
-        lines: [
-          ...(saved.length > 0
-            ? [`Saved ${saved.length} in ${json.dir ?? 'the workspace'}: ${saved.join(', ')}.`]
-            : []),
-          ...failed,
-          ...warned,
-        ],
-      });
+      if (!res.ok || !json.imported) {
+        throw new Error(json.error ?? `Import failed (HTTP ${res.status})`);
+      }
+
+      const addVerbs = json.imported.map((item) => ({
+        verb: 'add_media' as const,
+        path: item.path,
+      }));
+      if (addVerbs.length > 0) {
+        await applyTimelineVerbs(addVerbs, timeline);
+      }
+      await Promise.all([refreshTimeline(), refreshSession()]);
+      setStageMode('play');
     } catch (err) {
-      setSafetyError(`Export failed: ${err instanceof Error ? err.message : String(err)}`);
+      setBannerError(err instanceof Error ? err.message : String(err));
     } finally {
-      setExportingAll(false);
+      setUploading(false);
     }
   }
 
-  async function handleTimelineHistory(direction: 'undo' | 'redo'): Promise<void> {
-    setVerbError(null);
+  async function handleRemoveClip(clipId: string): Promise<void> {
+    setBusy(true);
+    setBannerError(null);
+    try {
+      await applyTimelineVerbs([{ verb: 'remove', clipId }], timeline);
+      await Promise.all([refreshTimeline(), refreshSession()]);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleClearTimeline(): Promise<void> {
+    if (mediaClips.length === 0) return;
+    if (!window.confirm(`Clear all ${mediaClips.length} clip(s) from the timeline? (You can Undo this.)`)) {
+      return;
+    }
+    setBusy(true);
+    setBannerError(null);
+    try {
+      await applyTimelineVerbs(
+        mediaClips.map((clip) => ({ verb: 'remove' as const, clipId: clip.id })),
+        timeline,
+      );
+      setExportedOpId(null);
+      setPlayheadSec(0);
+      await Promise.all([refreshTimeline(), refreshSession()]);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handlePromptSubmit(prompt: string): Promise<void> {
+    setBusy(true);
+    setBannerError(null);
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    try {
+      const res = await fetch(withTimeline('/api/prompt', timeline), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt,
+          timeline,
+          selectedClipId: activeClip?.id,
+          apply: true,
+        }),
+      });
+      const json = (await res.json()) as {
+        source?: 'gemini' | 'local';
+        summary?: string;
+        verbs?: Array<{ verb: string } & Record<string, unknown>>;
+        warnings?: string[];
+        applied?: number;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(json.error ?? `HTTP ${res.status}`);
+      }
+      setTurns((prev) => [
+        ...prev,
+        {
+          id,
+          prompt,
+          source: json.source ?? 'local',
+          summary: json.summary ?? 'Done',
+          verbs: json.verbs ?? [],
+          warnings: json.warnings ?? [],
+          applied: json.applied ?? 0,
+        },
+      ]);
+      await Promise.all([refreshTimeline(), refreshSession()]);
+      setExportedOpId(null);
+      setStageMode('preview');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setTurns((prev) => [
+        ...prev,
+        {
+          id,
+          prompt,
+          source: 'local',
+          summary: 'Failed',
+          verbs: [],
+          warnings: [],
+          applied: 0,
+          error: msg,
+        },
+      ]);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleHistory(direction: 'undo' | 'redo'): Promise<void> {
+    setBannerError(null);
     try {
       const res = await fetch(withTimeline(`/api/timeline/${direction}`, timeline), {
         method: 'POST',
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      await Promise.all([refreshTimeline(), refresh()]);
+      if (!res.ok) {
+        const json = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(json.error ?? `HTTP ${res.status}`);
+      }
+      await Promise.all([refreshTimeline(), refreshSession()]);
+      setStageMode('preview');
     } catch (err) {
-      setSafetyError(
-        `Timeline ${direction} failed: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      setBannerError(err instanceof Error ? err.message : String(err));
     }
   }
 
   async function handleExport(): Promise<void> {
-    setVerbBusy(true);
-    setSafetyError(null);
-    setNotice(null);
+    setExporting(true);
+    setBannerError(null);
     try {
       const res = await fetch(withTimeline('/api/timeline/export', timeline), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: '{}',
       });
-      const json = (await res.json()) as { id?: string; error?: string; warnings?: string[] };
-      if (!res.ok || !json.id) throw new Error(json.error ?? `HTTP ${res.status}`);
-      await refresh(); // the export op now shows in Outputs
-      selectOp(json.id); // and plays in the inspector
-      if (json.warnings?.length) setNotice({ kind: 'warn', lines: json.warnings });
+      const json = (await res.json()) as { id?: string; error?: string };
+      if (!res.ok || !json.id) {
+        throw new Error(json.error ?? `Export failed (HTTP ${res.status})`);
+      }
+      setExportedOpId(json.id);
+      setStageMode('rendered');
+      await refreshSession();
     } catch (err) {
-      setSafetyError(`Export failed: ${err instanceof Error ? err.message : String(err)}`);
+      setBannerError(err instanceof Error ? err.message : String(err));
     } finally {
-      setVerbBusy(false);
+      setExporting(false);
     }
   }
 
-  function handlePickTool(name: string) {
-    setActiveTool(name);
-    setPickerOpen(false);
-    setSelectedId(null);
-    setSelectedClipId(null);
-  }
-
-  async function handleFormSuccess(): Promise<void> {
-    setActiveTool(null);
-    await refresh();
-  }
-
-  function handleFormCancel() {
-    setActiveTool(null);
-  }
-
-  async function handleImported(): Promise<void> {
-    await refresh();
-  }
-
-  async function handleUndo() {
-    setSafetyError(null);
-    const result = await safety.popOrRestore();
-    if (!result && safety.error) {
-      setSafetyError(safety.error);
-      return;
+  function onDrop(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    setDragging(false);
+    if (e.dataTransfer.files.length > 0) {
+      void uploadAndAddFiles(e.dataTransfer.files);
     }
-    setActiveTool(null);
-    await refresh();
   }
 
-  async function handleSnapshot() {
-    setSafetyError(null);
-    const label = window.prompt(
-      'Snapshot label (letters, digits, _, -). Leave blank for the default snap-<N>.',
-    );
-    // null = user hit cancel; "" = user hit OK with empty input → default name
-    if (label === null) return;
-    const result = await safety.takeSnapshot(label || undefined);
-    if (!result && safety.error) setSafetyError(safety.error);
-  }
-
-  async function handleRestore(label: string) {
-    if (
-      !window.confirm(
-        `Restore snapshot "${label}"? The current session log will be replaced (output files are not deleted).`,
-      )
-    ) {
-      return;
+  function onFileChange(e: ChangeEvent<HTMLInputElement>) {
+    if (e.target.files && e.target.files.length > 0) {
+      void uploadAndAddFiles(e.target.files);
+      e.target.value = '';
     }
-    setSafetyError(null);
-    const result = await safety.popOrRestore(label);
-    if (!result && safety.error) {
-      setSafetyError(safety.error);
-      return;
-    }
-    setActiveTool(null);
-    setSelectedId(null);
-    await refresh();
   }
-
-  // The hook reads the latest handler refs internally, so passing fresh
-  // closures here doesn't thrash the window event listener.
-  useKeyboardShortcuts({
-    onUndo: () => void handleUndo(),
-    onSnapshot: () => void handleSnapshot(),
-    onNewOp: () => setPickerOpen(true),
-    onEscape: () => {
-      if (pickerOpen) setPickerOpen(false);
-      else if (activeTool) setActiveTool(null);
-    },
-  });
 
   return (
     <div className="app">
-      <Header
-        totalOps={session.entries.length}
-        onNewOp={() => setPickerOpen(true)}
-        onUndo={() => void handleUndo()}
-        onSnapshot={() => void handleSnapshot()}
-        snapshots={safety.snapshots}
-        onRestore={(label) => void handleRestore(label)}
-        safetyLoading={safety.loading}
-      />
-      {safetyError ? <div className="safety-error-bar">{safetyError}</div> : null}
-      <ImportZone onImported={handleImported} />
-      <Timeline
-        session={session}
-        selectedOpId={selectedId}
-        onSelect={selectOp}
-        onConcatSuccess={refresh}
-      />
-      <main className="main">
-        <OpList entries={session.entries} selectedId={selectedId} onSelect={selectOp} />
-        <div className="stage">
-          <Viewer key={timeline} timeline={timeline} atSec={playheadSec} rev={composition.rev} />
-          <div className="stage-detail">
-            {error ? (
-              <section className="detail">
-                <div className="placeholder">Could not load session: {error}</div>
-              </section>
-            ) : loading ? (
-              <section className="detail">
-                <div className="placeholder">Loading…</div>
-              </section>
-            ) : activeTool ? (
-              <section className="detail">
-                <ActiveForm
-                  name={activeTool}
-                  session={session}
-                  onSuccess={handleFormSuccess}
-                  onCancel={handleFormCancel}
-                />
-              </section>
-            ) : selected ? (
-              <ClipInspector
-                key={selected.clip.id}
-                timeline={timeline}
-                clip={selected.clip}
-                mediaNames={names}
-                cameras={cameras}
-                playheadSec={playheadSec}
-                hasNext={nextClipOnTrack(selected.track, selected.clip) !== null}
-                canvasFit={composition.fit}
-                trackMediaIds={selected.track.clips
-                  .filter((c) => c.kind === 'media')
-                  .map((c) => c.id)}
-                busy={verbBusy}
-                error={verbError}
-                nextShortId={freeShortId}
-                onApply={handleApplyVerbs}
-                onMakeShort={handleMakeShort}
-                onSeek={setPlayheadSec}
-                onClose={() => setSelectedClipId(null)}
-              />
-            ) : (
-              // Keyed by op, so a refused file is asked about again on reselect.
-              <DetailPane key={selectedEntry?.id} entry={selectedEntry} />
-            )}
-          </div>
+      <header className="topbar">
+        <div className="brand">
+          <span className="brand-dot" aria-hidden="true" />
+          <h1>ClipStudio</h1>
+          <span className="meta-pill">
+            {aspectLabel(composition.width, composition.height)} · {formatSec(totalDuration)}
+          </span>
         </div>
+
+        <div className="topbar-actions">
+          {timelines.length > 1 ? (
+            <select
+              className="timeline-select"
+              value={timeline}
+              onChange={(e) => selectTimeline(e.target.value || MAIN_TIMELINE)}
+              aria-label="Active timeline"
+            >
+              {timelines.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.id}
+                </option>
+              ))}
+            </select>
+          ) : null}
+
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={uploading}
+          >
+            {uploading ? 'Uploading…' : '+ Media'}
+          </button>
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => void handleHistory('undo')}
+            disabled={busy || !historyState.canUndo}
+          >
+            Undo
+          </button>
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => void handleHistory('redo')}
+            disabled={busy || !historyState.canRedo}
+          >
+            Redo
+          </button>
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => void handleClearTimeline()}
+            disabled={busy || mediaClips.length === 0}
+          >
+            Clear
+          </button>
+          <button
+            type="button"
+            className="btn-primary"
+            onClick={() => void handleExport()}
+            disabled={exporting || mediaClips.length === 0}
+          >
+            {exporting ? 'Exporting…' : 'Export MP4'}
+          </button>
+        </div>
+
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="video/*,audio/*,image/*"
+          multiple
+          hidden
+          onChange={onFileChange}
+        />
+      </header>
+
+      {bannerError ? (
+        <div className="error-banner" role="alert">
+          <span>{bannerError}</span>
+          <button type="button" className="btn-ghost" onClick={() => setBannerError(null)}>
+            Dismiss
+          </button>
+        </div>
+      ) : null}
+
+      <main className="workspace">
+        <section
+          className={`stage-pane ${dragging ? 'is-dragging' : ''}`}
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragging(true);
+          }}
+          onDragLeave={() => setDragging(false)}
+          onDrop={onDrop}
+        >
+          {mediaClips.length === 0 ? (
+            <div className="upload-hero">
+              <div className="upload-icon" aria-hidden="true">
+                ▶
+              </div>
+              <h2>Drop a video to begin</h2>
+              <p>
+                Upload an MP4 or MOV from your device, then describe edits in plain English.
+              </p>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={uploading}
+              >
+                {uploading ? 'Importing…' : 'Choose video file'}
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="stage-toolbar">
+                <div className="mode-tabs">
+                  <button
+                    type="button"
+                    className={`mode-tab ${stageMode === 'play' ? 'active' : ''}`}
+                    onClick={() => {
+                      setVideoError(null);
+                      setStageMode('play');
+                    }}
+                  >
+                    Play source
+                  </button>
+                  <button
+                    type="button"
+                    className={`mode-tab ${stageMode === 'preview' ? 'active' : ''}`}
+                    onClick={() => setStageMode('preview')}
+                  >
+                    Edit preview
+                  </button>
+                  {exportedOpId ? (
+                    <button
+                      type="button"
+                      className={`mode-tab ${stageMode === 'rendered' ? 'active' : ''}`}
+                      onClick={() => setStageMode('rendered')}
+                    >
+                      Rendered MP4
+                    </button>
+                  ) : null}
+                </div>
+                {exportedOpId ? (
+                  <a
+                    className="download-link"
+                    href={`/api/output/${encodeURIComponent(exportedOpId)}`}
+                    download
+                  >
+                    Download MP4
+                  </a>
+                ) : null}
+              </div>
+
+              <div className="stage-frame">
+                {stageMode === 'rendered' && exportedOpId ? (
+                  <video
+                    key={exportedOpId}
+                    className="rendered-video"
+                    src={`/api/output/${encodeURIComponent(exportedOpId)}`}
+                    controls
+                    playsInline
+                  />
+                ) : stageMode === 'play' && activeClip ? (
+                  activeClipIsImage ? (
+                    <img
+                      key={activeClip.mediaId}
+                      className="rendered-video"
+                      src={`/api/media/${encodeURIComponent(activeClip.mediaId)}`}
+                      alt={activeClipLabel}
+                    />
+                  ) : videoError ? (
+                    <div className="viewer-msg">{videoError}</div>
+                  ) : (
+                    <video
+                      key={activeClip.mediaId}
+                      className="rendered-video"
+                      src={`/api/media/${encodeURIComponent(activeClip.mediaId)}`}
+                      controls
+                      playsInline
+                      onError={() =>
+                        setVideoError(
+                          'Could not play this video directly. Try "Edit preview" or restart the server (`pnpm start ui`).',
+                        )
+                      }
+                    />
+                  )
+                ) : (
+                  <Viewer
+                    key={timeline}
+                    timeline={timeline}
+                    atSec={playheadSec}
+                    rev={composition.rev}
+                  />
+                )}
+              </div>
+
+              {stageMode === 'preview' ? (
+                <div className="scrubber-bar">
+                  <button
+                    type="button"
+                    className="btn-ghost preview-play-btn"
+                    onClick={() => setPreviewPlaying((p) => !p)}
+                    aria-label={previewPlaying ? 'Pause preview' : 'Play preview'}
+                  >
+                    {previewPlaying ? '❚❚' : '▶'}
+                  </button>
+                  <span className="scrubber-time">{formatSec(playheadSec)}</span>
+                  <input
+                    type="range"
+                    className="scrubber-range"
+                    min={0}
+                    max={Math.max(0.1, totalDuration)}
+                    step={0.1}
+                    value={Math.min(playheadSec, totalDuration)}
+                    onChange={(e) => {
+                      setPreviewPlaying(false);
+                      setPlayheadSec(Number(e.target.value));
+                    }}
+                    aria-label="Timeline playhead"
+                  />
+                  <span className="scrubber-time">{formatSec(totalDuration)}</span>
+                </div>
+              ) : null}
+
+              {exporting ? (
+                <div className="export-status-note">
+                  Rendering {formatSec(totalDuration)} ({mediaClips.length} segment
+                  {mediaClips.length === 1 ? '' : 's'}) locally with FFmpeg — long videos can take
+                  several minutes.
+                </div>
+              ) : null}
+
+              <div className="clip-strip-wrap">
+                {mediaClips.length > 8 ? (
+                  <div className="clip-summary-bar">
+                    <span>
+                      {mediaClips.length} segments on timeline ({formatSec(totalDuration)})
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-ghost clip-toggle-btn"
+                      onClick={() => setShowAllClips((v) => !v)}
+                    >
+                      {showAllClips ? 'Hide segments' : 'Show segments'}
+                    </button>
+                  </div>
+                ) : null}
+
+                {mediaClips.length <= 8 || showAllClips ? (
+                  <div className="clip-strip" aria-label="Timeline clips">
+                    {mediaClips.map((clip, index) => {
+                      const isActive = activeClip?.id === clip.id;
+                      return (
+                        <div key={clip.id} className={`clip-pill ${isActive ? 'active' : ''}`}>
+                          <button
+                            type="button"
+                            className="clip-select-btn"
+                            onClick={() => {
+                              setSelectedClipId(clip.id);
+                              setPlayheadSec(clip.startSec);
+                              setVideoError(null);
+                            }}
+                          >
+                            <span className="clip-index">{index + 1}</span>
+                            <span className="clip-name">
+                              {fileLabel(names.get(clip.mediaId) ?? clip.id)}
+                            </span>
+                            <span className="clip-dur">
+                              {(clip.sourceOutSec - clip.sourceInSec).toFixed(1)}s
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            className="clip-remove-btn"
+                            title="Remove clip from timeline"
+                            aria-label={`Remove ${fileLabel(names.get(clip.mediaId) ?? clip.id)}`}
+                            disabled={busy}
+                            onClick={() => void handleRemoveClip(clip.id)}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </div>
+            </>
+          )}
+        </section>
+
+        <PromptPanel
+          turns={turns}
+          busy={busy}
+          hasMedia={mediaClips.length > 0}
+          geminiConfigured={geminiConfigured}
+          onSubmitPrompt={handlePromptSubmit}
+        />
       </main>
-      <TimelineTabs
-        timelines={timelines}
-        current={timeline}
-        exportingAll={exportingAll}
-        notice={notice}
-        onSelect={openTimeline}
-        onDelete={(id) => void handleDeleteTimeline(id)}
-        onExportAll={() => void handleExportAll()}
-        onDismissNotice={() => setNotice(null)}
-      />
-      <DocTimeline
-        timeline={timeline}
-        composition={composition}
-        mediaNames={names}
-        selectedClipId={selectedClipId}
-        onSelectClip={selectClip}
-        playheadSec={playheadSec}
-        onScrub={setPlayheadSec}
-        onExport={() => void handleExport()}
-        exporting={verbBusy}
-        onUndo={() => void handleTimelineHistory('undo')}
-        onRedo={() => void handleTimelineHistory('redo')}
-        onApply={handleApplyVerbs}
-        verbError={verbError}
-      />
-      <ToolPickerModal
-        open={pickerOpen}
-        onClose={() => setPickerOpen(false)}
-        onPick={handlePickTool}
-      />
     </div>
   );
-}
-
-/**
- * Dispatch by tool name. Each form takes the same `(session, onSuccess,
- * onCancel)` shape — adding a new form means one new import + one new case.
- */
-function ActiveForm({
-  name,
-  session,
-  onSuccess,
-  onCancel,
-}: {
-  name: string;
-  session: ReturnType<typeof useSession>['session'];
-  onSuccess: () => void | Promise<void>;
-  onCancel: () => void;
-}) {
-  const handleSuccess = () => {
-    void onSuccess();
-  };
-  switch (name) {
-    case 'trim':
-      return <TrimForm session={session} onSuccess={handleSuccess} onCancel={onCancel} />;
-    case 'split':
-      return <SplitForm session={session} onSuccess={handleSuccess} onCancel={onCancel} />;
-    case 'concat':
-      return <ConcatForm session={session} onSuccess={handleSuccess} onCancel={onCancel} />;
-    case 'add_text':
-      return <AddTextForm session={session} onSuccess={handleSuccess} onCancel={onCancel} />;
-    case 'add_title_card':
-      return <AddTitleCardForm session={session} onSuccess={handleSuccess} onCancel={onCancel} />;
-    case 'add_captions':
-      return <AddCaptionsForm session={session} onSuccess={handleSuccess} onCancel={onCancel} />;
-    case 'transition':
-      return <TransitionForm session={session} onSuccess={handleSuccess} onCancel={onCancel} />;
-    case 'render':
-      return <RenderForm session={session} onSuccess={handleSuccess} onCancel={onCancel} />;
-    case 'highlight_reel':
-      return <HighlightReelForm session={session} onSuccess={handleSuccess} onCancel={onCancel} />;
-    case 'silence_remove':
-      return <SilenceRemoveForm session={session} onSuccess={handleSuccess} onCancel={onCancel} />;
-    case 'chroma_key':
-      return <ChromaKeyForm session={session} onSuccess={handleSuccess} onCancel={onCancel} />;
-    default:
-      return <div className="placeholder">No form for "{name}".</div>;
-  }
 }

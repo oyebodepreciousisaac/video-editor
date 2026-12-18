@@ -13,6 +13,7 @@ import { csrf } from 'hono/csrf';
 import open from 'open';
 import { ZodError, z } from 'zod';
 import { buildThumbnailArgs } from '../ffmpeg/args/preview.js';
+import { planPrompt, PromptPlanRequestSchema } from '../planner/index.js';
 import { probe } from '../ffmpeg/probe.js';
 import { runFfmpeg } from '../ffmpeg/run.js';
 import { appendOp, readSession, SessionCorruptError, snapshotsDir } from '../session/store.js';
@@ -330,6 +331,75 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
       // A lost write race is retriable (409); a stale/bad clip reference, or a clip
       // silence removal or transcription can't work on, is a client condition
       // (422) — neither is a server fault.
+      if (err instanceof WorkspaceBoundaryError) return c.json({ error: err.message }, 403);
+      if (err instanceof CompositionConflictError) return c.json({ error: err.message }, 409);
+      if (err instanceof CompositionOpError) return c.json({ error: err.message }, 422);
+      if (isClipConditionError(err)) return c.json({ error: (err as Error).message }, 422);
+      const message = err instanceof Error ? err.message : String(err);
+      return c.json({ error: message }, 500);
+    }
+  });
+
+  /** GET /api/prompt/status — whether GEMINI_API_KEY is active in this server process. */
+  app.get('/api/prompt/status', (c) => {
+    return c.json({ geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()) });
+  });
+
+  /**
+   * POST /api/prompt — plan natural-language edits into timeline verbs and
+   * optionally apply them in one undoable step.
+   */
+  app.post('/api/prompt', async (c) => {
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Body must be JSON' }, 400);
+    }
+    try {
+      const req = PromptPlanRequestSchema.parse(body);
+      const targetTimeline = req.timeline ?? timelineOf(c);
+      if (!TimelineIdSchema.safeParse(targetTimeline).success) {
+        return c.json({ error: `Invalid timeline id "${targetTimeline}".` }, 400);
+      }
+      const comp = await readComposition(targetTimeline);
+      const mediaMap = await buildMediaMap();
+      const mediaNames: Record<string, string> = {};
+      for (const [id, ref] of mediaMap.entries()) {
+        mediaNames[id] = basename(ref.path);
+      }
+
+      const plan = await planPrompt(req.prompt, {
+        composition: comp,
+        mediaNames,
+        selectedClipId: req.selectedClipId,
+      });
+      const shouldApply = req.apply !== false;
+
+      if (shouldApply && plan.verbs.length > 0) {
+        const { doc, ops, warnings } = await applyVerbs(
+          plan.verbs,
+          makeVerbContext(),
+          targetTimeline,
+        );
+        return c.json({
+          ...plan,
+          applied: ops.length,
+          document: doc,
+          warnings: [...plan.warnings, ...warnings],
+        });
+      }
+
+      return c.json({
+        ...plan,
+        applied: 0,
+        document: comp,
+      });
+    } catch (err) {
+      if (isTimelineError(err)) throw err;
+      if (err instanceof ZodError) {
+        return c.json({ error: 'Validation failed', issues: err.issues }, 400);
+      }
       if (err instanceof WorkspaceBoundaryError) return c.json({ error: err.message }, 403);
       if (err instanceof CompositionConflictError) return c.json({ error: err.message }, 409);
       if (err instanceof CompositionOpError) return c.json({ error: err.message }, 422);
@@ -814,6 +884,67 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
     return path === null ? null : resolveInWorkspace(path);
   }
 
+  async function streamMediaFile(c: Context, path: string): Promise<Response> {
+    if (!existsSync(path)) return c.text(`Output file missing: ${path}`, 410);
+
+    const { size } = await stat(path);
+    const ext = path.split('.').pop()?.toLowerCase() ?? 'bin';
+    const mime =
+      ext === 'mp4' || ext === 'mov'
+        ? 'video/mp4'
+        : ext === 'webm'
+          ? 'video/webm'
+          : ext === 'jpg' || ext === 'jpeg'
+            ? 'image/jpeg'
+            : ext === 'png'
+              ? 'image/png'
+              : 'application/octet-stream';
+
+    const isHead = c.req.method === 'HEAD';
+    const range =
+      isHead || c.req.header('if-range') ? null : parseRange(c.req.header('range'), size);
+    if (range === 'invalid') {
+      return c.body(null, 416, { 'Content-Range': `bytes */${size}` });
+    }
+    const [start, end] = range ?? [0, size - 1];
+    const headers: Record<string, string> = {
+      'Content-Type': mime,
+      'Accept-Ranges': 'bytes',
+      'Content-Length': String(end - start + 1),
+    };
+    if (range) headers['Content-Range'] = `bytes ${start}-${end}/${size}`;
+    const status = range ? 206 : 200;
+    if (isHead) return c.body(null, status, headers);
+    const body = Readable.toWeb(
+      createReadStream(path, {
+        ...(range ? { start, end } : {}),
+        signal: c.req.raw.signal,
+      }),
+    ) as ReadableStream;
+    return c.body(body, status, headers);
+  }
+
+  /**
+   * Stream a registered media file by its mediaId (confined to workspace) so
+   * the web UI can play source clips immediately before exporting.
+   */
+  app.get('/api/media/:mediaId', async (c) => {
+    const mediaId = c.req.param('mediaId');
+    const mediaMap = await buildMediaMap();
+    const ref = mediaMap.get(mediaId);
+    if (!ref) return c.text(`No media ${mediaId}`, 404);
+    let safePath: string;
+    try {
+      safePath = resolveInWorkspace(ref.path);
+    } catch (err) {
+      if (err instanceof WorkspaceBoundaryError) {
+        return c.json({ error: err.message, reason: err.reason, detail: err.detail }, 403);
+      }
+      throw err;
+    }
+    return streamMediaFile(c, safePath);
+  });
+
   /**
    * Stream the output file recorded under an op. The path comes from
    * `session.json`, never from the client, and is re-checked against the
@@ -838,50 +969,7 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
       throw err;
     }
     if (!path) return c.text(`Op ${opId} has no playable output`, 404);
-    if (!existsSync(path)) return c.text(`Output file missing: ${path}`, 410);
-
-    const { size } = await stat(path);
-    const ext = path.split('.').pop()?.toLowerCase() ?? 'bin';
-    const mime =
-      ext === 'mp4' || ext === 'mov'
-        ? 'video/mp4'
-        : ext === 'webm'
-          ? 'video/webm'
-          : ext === 'jpg' || ext === 'jpeg'
-            ? 'image/jpeg'
-            : ext === 'png'
-              ? 'image/png'
-              : 'application/octet-stream';
-
-    // Our exports keep the mp4 index at the end, so a player without ranges
-    // downloads the whole file before the first frame. Ranges apply to GET
-    // only. `If-Range` asks for the range only if the file is unchanged, which
-    // this route can't check, so such a request gets the whole file.
-    const isHead = c.req.method === 'HEAD';
-    const range =
-      isHead || c.req.header('if-range') ? null : parseRange(c.req.header('range'), size);
-    if (range === 'invalid') {
-      return c.body(null, 416, { 'Content-Range': `bytes */${size}` });
-    }
-    const [start, end] = range ?? [0, size - 1];
-    const headers: Record<string, string> = {
-      'Content-Type': mime,
-      'Accept-Ranges': 'bytes',
-      'Content-Length': String(end - start + 1),
-    };
-    if (range) headers['Content-Range'] = `bytes ${start}-${end}/${size}`;
-    const status = range ? 206 : 200;
-    // A HEAD reply has no body; opening the file for it would leave it open.
-    if (isHead) return c.body(null, status, headers);
-    // No range means the whole file, which also covers an empty one (end -1).
-    // The signal closes the file when the player drops the request.
-    const body = Readable.toWeb(
-      createReadStream(path, {
-        ...(range ? { start, end } : {}),
-        signal: c.req.raw.signal,
-      }),
-    ) as ReadableStream;
-    return c.body(body, status, headers);
+    return streamMediaFile(c, path);
   });
 
   /**

@@ -5,6 +5,14 @@ import { withTimeline } from './timelines.js';
  *  Loosely typed at the field level — the server validates with Zod, which is the
  *  real guardrail, so the UI only has to get the verb name + shape roughly right. */
 export type Verb =
+  | {
+      verb: 'add_media';
+      path: string;
+      track?: string;
+      startSec?: number;
+      sourceInSec?: number;
+      sourceOutSec?: number;
+    }
   | { verb: 'trim'; clipId: string; sourceInSec?: number; sourceOutSec?: number }
   | { verb: 'move'; clipId: string; startSec?: number; toTrack?: string }
   | { verb: 'split'; clipId: string; atSec: number }

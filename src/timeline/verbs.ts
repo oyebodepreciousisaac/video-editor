@@ -644,6 +644,13 @@ const EDITABLE_VERB_SCHEMAS = [
     durationSec: z.number().positive().max(10).optional(),
     track: z.string().optional(),
   }),
+  z.object({
+    verb: z.literal('adjust'),
+    clipId: z.string().describe('Media clip to color/brightness adjust.'),
+    brightness: z.number().min(-1).max(1).optional().describe('-1 (dark) to 1 (bright), default 0.'),
+    contrast: z.number().min(0).max(4).optional().describe('0 to 4, default 1.'),
+    saturation: z.number().min(0).max(3).optional().describe('0 (grayscale) to 3, default 1.'),
+  }),
 ] as const;
 
 /**
@@ -1042,6 +1049,28 @@ export async function lowerVerb(
           },
         },
       ];
+    case 'adjust': {
+      const found = findClip(comp, verb.clipId);
+      const ops: CompositionOp[] = [];
+      if (found?.clip.kind === 'media') {
+        for (let i = found.clip.effects.length - 1; i >= 0; i--) {
+          if (found.clip.effects[i]?.type === 'adjust') {
+            ops.push({ op: 'removeEffect', clipId: verb.clipId, index: i });
+          }
+        }
+      }
+      ops.push({
+        op: 'addEffect',
+        clipId: verb.clipId,
+        effect: {
+          type: 'adjust',
+          brightness: verb.brightness ?? 0,
+          contrast: verb.contrast ?? 1,
+          saturation: verb.saturation ?? 1,
+        },
+      });
+      return ops;
+    }
     case 'set_transform': {
       const transform: Record<string, number> = {};
       if (verb.scale !== undefined) transform.scale = verb.scale;
