@@ -651,6 +651,22 @@ const EDITABLE_VERB_SCHEMAS = [
     contrast: z.number().min(0).max(4).optional().describe('0 to 4, default 1.'),
     saturation: z.number().min(0).max(3).optional().describe('0 (grayscale) to 3, default 1.'),
   }),
+  z.object({
+    verb: z.literal('set_speed'),
+    clipId: z.string().describe('Media clip to speed up or slow down.'),
+    factor: z.number().min(0.25).max(4).describe('Playback speed multiplier (e.g. 0.5, 1.5, 2).'),
+  }),
+  z.object({
+    verb: z.literal('set_volume'),
+    clipId: z.string().describe('Media clip to adjust volume or mute.'),
+    gain: z.number().min(0).max(2).describe('Volume gain: 0 = mute, 1 = normal, 2 = double.'),
+  }),
+  z.object({
+    verb: z.literal('add_fade'),
+    clipId: z.string().describe('Media clip to fade in or fade out.'),
+    kind: z.enum(['in', 'out']).describe('Fade direction: in or out.'),
+    durationSec: z.number().positive().max(10).describe('Fade length in seconds.'),
+  }),
 ] as const;
 
 /**
@@ -1068,6 +1084,62 @@ export async function lowerVerb(
           contrast: verb.contrast ?? 1,
           saturation: verb.saturation ?? 1,
         },
+      });
+      return ops;
+    }
+    case 'set_speed': {
+      const found = findClip(comp, verb.clipId);
+      const ops: CompositionOp[] = [];
+      if (found?.clip.kind === 'media') {
+        for (let i = found.clip.effects.length - 1; i >= 0; i--) {
+          if (found.clip.effects[i]?.type === 'speed') {
+            ops.push({ op: 'removeEffect', clipId: verb.clipId, index: i });
+          }
+        }
+      }
+      if (verb.factor !== 1) {
+        ops.push({
+          op: 'addEffect',
+          clipId: verb.clipId,
+          effect: { type: 'speed', factor: verb.factor },
+        });
+      }
+      return ops;
+    }
+    case 'set_volume': {
+      const found = findClip(comp, verb.clipId);
+      const ops: CompositionOp[] = [];
+      if (found?.clip.kind === 'media') {
+        for (let i = found.clip.effects.length - 1; i >= 0; i--) {
+          if (found.clip.effects[i]?.type === 'volume') {
+            ops.push({ op: 'removeEffect', clipId: verb.clipId, index: i });
+          }
+        }
+      }
+      if (verb.gain !== 1) {
+        ops.push({
+          op: 'addEffect',
+          clipId: verb.clipId,
+          effect: { type: 'volume', gain: verb.gain },
+        });
+      }
+      return ops;
+    }
+    case 'add_fade': {
+      const effectType = verb.kind === 'in' ? 'fadeIn' : 'fadeOut';
+      const found = findClip(comp, verb.clipId);
+      const ops: CompositionOp[] = [];
+      if (found?.clip.kind === 'media') {
+        for (let i = found.clip.effects.length - 1; i >= 0; i--) {
+          if (found.clip.effects[i]?.type === effectType) {
+            ops.push({ op: 'removeEffect', clipId: verb.clipId, index: i });
+          }
+        }
+      }
+      ops.push({
+        op: 'addEffect',
+        clipId: verb.clipId,
+        effect: { type: effectType, durationSec: verb.durationSec },
       });
       return ops;
     }

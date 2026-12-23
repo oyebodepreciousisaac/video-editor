@@ -180,7 +180,7 @@ const EXPORT_VIDEO_ENCODE = [
   '-c:v',
   'libx264',
   '-preset',
-  'fast',
+  'veryfast',
   '-crf',
   '23',
   '-pix_fmt',

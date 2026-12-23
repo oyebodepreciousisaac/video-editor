@@ -20,10 +20,25 @@ export interface PromptPlanResult {
   warnings: string[];
 }
 
+export interface TranscriptWordHint {
+  index: number;
+  text: string;
+  startSec: number;
+  endSec: number;
+}
+
+export interface TranscriptSummaryHint {
+  clipId: string;
+  transcriptId: string;
+  words: TranscriptWordHint[];
+}
+
 export interface PlannerContext {
   composition: Composition;
   mediaNames: Record<string, string>;
   selectedClipId?: string;
+  whisperConfigured?: boolean;
+  transcriptSummary?: TranscriptSummaryHint;
 }
 
 /** Verbs that require Whisper transcription (disabled until Whisper is configured). */

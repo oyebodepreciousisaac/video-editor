@@ -1,0 +1,12 @@
+node_modules
+dist
+release
+.env
+.env.*
+.git
+.github
+tests
+*.mp4
+*.mov
+*.webm
+*.log

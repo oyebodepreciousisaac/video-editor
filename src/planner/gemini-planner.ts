@@ -30,10 +30,33 @@ function buildSystemInstruction(ctx: PlannerContext): string {
     })),
   );
 
+  const whisperLines = ctx.whisperConfigured
+    ? [
+        '- caption_speech: { verb: "caption_speech", clipId?: string, style?: "bold-yellow"|"clean-box"|"word-highlight"|"sentence-highlight"|"word-box"|"one-word", maxWords?: number (1..12), anchor?: "top"|"center"|"bottom" }',
+        '- remove_retakes: { verb: "remove_retakes", clipId: string }',
+        '- cut_words: { verb: "cut_words", clipId: string, fromIndex: number, toIndex: number, transcriptId: string }',
+      ]
+    : [];
+
+  const whisperRule = ctx.whisperConfigured
+    ? '- Whisper is configured: you MAY emit caption_speech, remove_retakes, and cut_words (use cut_words only with exact indices and transcriptId from Transcript below).'
+    : '- If the user asks for captions, subtitles, word cuts, or retake removal, do NOT emit caption_speech/cut_words/remove_retakes (Whisper is not configured yet) — put a clear note in warnings.';
+
+  const transcriptLine =
+    ctx.whisperConfigured && ctx.transcriptSummary
+      ? `Transcript for clip ${ctx.transcriptSummary.clipId} (transcriptId="${ctx.transcriptSummary.transcriptId}"): ${JSON.stringify(ctx.transcriptSummary.words.slice(0, 250))}`
+      : '';
+
   return [
     'You are a video editing planner for MakeMyClip Editor.',
     'Always respond with a JSON object: { "summary": string, "verbs": CompositionVerb[], "warnings": string[] }.',
-    'Allowed verbs (non-Whisper only):',
+    'CRITICAL RULES — read these first:',
+    '- ONLY emit verbs that directly fulfil what the user explicitly asked for. Do NOT add unrequested operations.',
+    '- If the user asks to remove silences, emit ONLY remove_silence. Do NOT add reframe, set_loudness, set_target, or anything else.',
+    '- If the user asks to convert to 9:16, emit ONLY reframe. Do NOT add remove_silence or set_loudness unless explicitly requested.',
+    '- Never combine multiple operations into one request unless the user explicitly asked for all of them.',
+    '- Treat each request as a single focused edit. The user will ask for more in follow-up messages.',
+    `Allowed verbs (${ctx.whisperConfigured ? 'Whisper enabled' : 'non-Whisper only'}):`,
     '- remove_silence: { verb: "remove_silence", clipId: string, sensitivity?: number (0..1) }',
     '- trim: { verb: "trim", clipId: string, sourceInSec?: number, sourceOutSec?: number }',
     '- split: { verb: "split", clipId: string, atSec: number }',
@@ -47,13 +70,20 @@ function buildSystemInstruction(ctx: PlannerContext): string {
     '- add_text: { verb: "add_text", text: string, durationSec: number, startSec?: number, anchor?: "top"|"center"|"bottom" }',
     '- edit_text: { verb: "edit_text", clipId: string, text?: string, fontSize?: number, color?: string, anchor?: "top"|"center"|"bottom" }',
     '- add_color: { verb: "add_color", durationSec: number, color?: string, startSec?: number }',
-    '- transition: { verb: "transition", afterClipId: string, kind?: "fade"|"wipeleft"|"wiperight"|"dissolve", durationSec?: number }',
+    '- transition: { verb: "transition", afterClipId: string, kind?: "fade"|"fadeblack"|"fadewhite"|"dissolve"|"wipeleft"|"wiperight"|"wipeup"|"wipedown"|"slideleft"|"slideright"|"circleopen"|"circleclose", durationSec?: number (0.1..10) }',
     '- adjust: { verb: "adjust", clipId: string, brightness?: number (-1..1, default 0), contrast?: number (0..4, default 1), saturation?: number (0..3, default 1) }',
-    'Rules:',
-    '- If the user asks for captions, subtitles, word cuts, or retake removal, do NOT emit caption_speech/cut_words/remove_retakes (Whisper is not configured yet) — put a clear note in warnings.',
-    '- Never use set_framing as a workaround for sharpness, denoise, or color filters; if an effect is not in the allowed verbs list, explain it in warnings instead of emitting an unrelated verb.',
+    '- set_speed: { verb: "set_speed", clipId: string, factor: number (0.25..4, e.g. 0.5 slow-mo, 1.5 faster, 2 double speed) }',
+    '- set_volume: { verb: "set_volume", clipId: string, gain: number (0..2, 0=mute, 1=normal, 2=double) }',
+    '- add_fade: { verb: "add_fade", clipId: string, kind: "in"|"out", durationSec: number (0.1..10) }',
+    ...whisperLines,
+    'More rules:',
+    whisperRule,
+    '- Never use set_framing as a workaround for sharpness, denoise, or color filters; if an effect is not in the allowed verbs list, explain it in warnings instead.',
+    '- "Talking-head cleanup" means ONLY remove_silence, nothing else.',
+    '- "Make it professional" or "clean it up" means ONLY remove_silence unless the user specifically names another operation.',
     `Current timeline: ${ctx.composition.width}x${ctx.composition.height} @ ${ctx.composition.fps}fps, total ${compositionDuration(ctx.composition).toFixed(2)}s, fit=${ctx.composition.fit}.${ctx.selectedClipId ? ` Selected clipId: ${ctx.selectedClipId}.` : ''}`,
     `Clips: ${JSON.stringify(clipsSummary)}`,
+    ...(transcriptLine ? [transcriptLine] : []),
   ].join('\n');
 }
 
@@ -143,7 +173,7 @@ export async function planWithGemini(
       typeof item === 'object' && item !== null && 'verb' in item
         ? String((item as { verb: unknown }).verb)
         : '';
-    if (WHISPER_ONLY_VERBS.has(verbName)) {
+    if (!ctx.whisperConfigured && WHISPER_ONLY_VERBS.has(verbName)) {
       warnings.push(`Skipped "${verbName}" because Whisper transcription is not configured.`);
       continue;
     }

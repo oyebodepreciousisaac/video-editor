@@ -120,15 +120,18 @@ export async function readSession(): Promise<Session> {
  * never litters the directory. This is the shared durability primitive for both
  * the session log and snapshots — the snapshot is a recovery source, so it must
  * be as torn-write-safe as the file it recovers.
+ *
+ * Windows note: `rename` over an existing open file throws EPERM on Windows.
+ * We detect that and retry with copyFile + unlink, which is not atomic but is
+ * safe enough for the single-process use case (the in-process write chain
+ * ensures only one writer runs at a time). The temp file is still fsynced first
+ * so at minimum the written data is durable before we touch the target.
  */
 export async function atomicWriteFile(filePath: string, data: string): Promise<void> {
   const dir = dirname(filePath);
   await mkdir(dir, { recursive: true });
   const tmp = resolve(dir, `.${randomBytes(6).toString('hex')}.tmp`);
 
-  // Write + fsync the temp file. On ANY failure (ENOSPC, EIO, EDQUOT, …) unlink
-  // the partial temp before rethrowing — leaving it would orphan one file per
-  // failed/retried write.
   try {
     const handle = await open(tmp, 'w');
     try {
@@ -137,7 +140,27 @@ export async function atomicWriteFile(filePath: string, data: string): Promise<v
     } finally {
       await handle.close();
     }
-    await rename(tmp, filePath);
+    try {
+      await rename(tmp, filePath);
+    } catch (renameErr) {
+      // Windows throws EPERM when renaming over a file another handle has open.
+      // Fall back to copyFile + unlink: not atomic, but safe for single-process
+      // use since the in-process write chain serialises all callers.
+      if (
+        renameErr instanceof Error &&
+        'code' in renameErr &&
+        (renameErr.code === 'EPERM' || renameErr.code === 'EBUSY')
+      ) {
+        const { copyFile } = await import('node:fs/promises');
+        try {
+          await copyFile(tmp, filePath);
+        } finally {
+          await unlink(tmp).catch(() => undefined);
+        }
+        return;
+      }
+      throw renameErr;
+    }
   } catch (err) {
     await unlink(tmp).catch(() => undefined);
     throw err;

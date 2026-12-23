@@ -56,7 +56,7 @@ import { ingest } from '../tools/ingest.js';
 import { preview } from '../tools/preview.js';
 import { snapshot } from '../tools/snapshot.js';
 import { undo } from '../tools/undo.js';
-import { TranscriptionUnavailableError } from '../transcribe/whisper.js';
+import { isWhisperConfigured, TranscriptionUnavailableError } from '../transcribe/whisper.js';
 import {
   ensureWorkspace,
   getWorkspace,
@@ -190,24 +190,31 @@ async function resolveOpEntry(
 }
 
 export async function startUiServer(options: UiServerOptions = {}): Promise<UiServer> {
-  const preferredPort = options.port ?? 5573;
-  const port = await getPort({ port: [preferredPort, preferredPort + 1, preferredPort + 2] });
+  const envPort = process.env.PORT ? Number(process.env.PORT) : undefined;
+  const preferredPort = options.port ?? (envPort && Number.isFinite(envPort) ? envPort : 5573);
+  const host = process.env.HOST?.trim() || (envPort ? '0.0.0.0' : '127.0.0.1');
+  const isCloudBind = host === '0.0.0.0' || Boolean(envPort);
+  const port = isCloudBind
+    ? preferredPort
+    : await getPort({ port: [preferredPort, preferredPort + 1, preferredPort + 2] });
 
   const app = new Hono();
 
+  app.get('/healthz', (c) => c.json({ ok: true }));
+
   // ─── API ────────────────────────────────────────────────────────────
 
-  // Keep web pages the user visits from driving the API. A DNS-rebinding page
-  // is same-origin to the browser, so only the Host name gives it away;
-  // `csrf()` rejects cross-site writes that skip the CORS preflight
-  // (text/plain, form, or no Content-Type), which the JSON-parsing handlers
-  // would otherwise accept.
-  app.use('/api/*', async (c, next) => {
-    if (!isLoopbackHost(c.req.header('host'))) {
-      return c.json({ error: 'Forbidden: clip ui only answers to 127.0.0.1 or localhost.' }, 403);
-    }
-    await next();
-  });
+  // In local mode (127.0.0.1), reject non-loopback Host headers to prevent
+  // DNS-rebinding. In cloud/container mode (HOST=0.0.0.0 or PORT set), allow
+  // the platform's public hostname while keeping CSRF protection on writes.
+  if (!isCloudBind) {
+    app.use('/api/*', async (c, next) => {
+      if (!isLoopbackHost(c.req.header('host'))) {
+        return c.json({ error: 'Forbidden: clip ui only answers to 127.0.0.1 or localhost.' }, 403);
+      }
+      await next();
+    });
+  }
   app.use('/api/*', csrf());
 
   app.onError((err, c) => {
@@ -340,9 +347,12 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
     }
   });
 
-  /** GET /api/prompt/status — whether GEMINI_API_KEY is active in this server process. */
+  /** GET /api/prompt/status — whether GEMINI_API_KEY and Whisper are active in this server process. */
   app.get('/api/prompt/status', (c) => {
-    return c.json({ geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()) });
+    return c.json({
+      geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      whisperConfigured: isWhisperConfigured(),
+    });
   });
 
   /**
@@ -369,14 +379,78 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
         mediaNames[id] = basename(ref.path);
       }
 
+      const whisperConfigured = isWhisperConfigured();
+      const mediaClips = comp.tracks.flatMap((t) =>
+        t.kind === 'video' ? t.clips.filter((clip) => clip.kind === 'media') : [],
+      );
+      const primaryClipId =
+        (req.selectedClipId && mediaClips.some((clip) => clip.id === req.selectedClipId)
+          ? req.selectedClipId
+          : mediaClips[0]?.id) ?? undefined;
+
+      // Pre-transcribe when the prompt asks for word/phrase/filler cuts so the planner
+      // has exact word indices and transcriptId.
+      let transcriptSummary:
+        | {
+            clipId: string;
+            transcriptId: string;
+            words: Array<{ index: number; text: string; startSec: number; endSec: number }>;
+          }
+        | undefined;
+      if (
+        whisperConfigured &&
+        primaryClipId &&
+        /\b(word|words|phrase|filler|um+|uh+|said|transcript)\b/i.test(req.prompt)
+      ) {
+        const result = await transcribeClip(
+          comp,
+          primaryClipId,
+          await clipConfinedMedia(comp, primaryClipId),
+        );
+        transcriptSummary = {
+          clipId: primaryClipId,
+          transcriptId: result.transcriptId,
+          words: result.words.map((w) => ({
+            index: w.index,
+            text: w.text,
+            startSec: w.startSec,
+            endSec: w.endSec,
+          })),
+        };
+      }
+
       const plan = await planPrompt(req.prompt, {
         composition: comp,
         mediaNames,
         selectedClipId: req.selectedClipId,
+        whisperConfigured,
+        transcriptSummary,
       });
       const shouldApply = req.apply !== false;
 
       if (shouldApply && plan.verbs.length > 0) {
+        // Ensure any clip targeted by Whisper verbs is transcribed first so
+        // `storedTranscriptForClip` inside `makeVerbContext` has a cached transcript.
+        if (whisperConfigured) {
+          const clipIdsToTranscribe = new Set<string>();
+          for (const verb of plan.verbs) {
+            if (verb.verb === 'remove_retakes' || verb.verb === 'cut_words') {
+              clipIdsToTranscribe.add(verb.clipId);
+            } else if (verb.verb === 'caption_speech') {
+              if (verb.clipId) {
+                clipIdsToTranscribe.add(verb.clipId);
+              } else {
+                for (const clip of mediaClips) {
+                  clipIdsToTranscribe.add(clip.id);
+                }
+              }
+            }
+          }
+          for (const clipId of clipIdsToTranscribe) {
+            await transcribeClip(comp, clipId, await clipConfinedMedia(comp, clipId));
+          }
+        }
+
         const { doc, ops, warnings } = await applyVerbs(
           plan.verbs,
           makeVerbContext(),
@@ -586,6 +660,59 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
       if (err instanceof WorkspaceBoundaryError) return c.json({ error: err.message }, 403);
       if (err instanceof CompileError) return c.json({ error: err.message }, 422);
       // A render failure (not a bad document) — clean retryable error, not a raw 500.
+      const message = err instanceof Error ? err.message : String(err);
+      return c.json({ error: message }, 503);
+    }
+  });
+
+  /**
+   * POST /api/timeline/preview-render — fast low-quality render (640px, CRF 32,
+   * veryfast) so the user can watch the edited result without waiting for a full
+   * export. The file is cached in the workspace under a stable name tied to the
+   * document revision; a stale rev triggers a fresh render.
+   */
+  app.post('/api/timeline/preview-render', async (c) => {
+    const timeline = timelineOf(c);
+    try {
+      const comp = await readComposition(timeline);
+      const media = await confinedMediaMap(comp);
+      // Name includes rev so a new edit always produces a fresh file.
+      const previewPath = resolve(
+        getWorkspace(),
+        `preview-${timeline}-r${comp.rev}.mp4`,
+      );
+      // Reuse an existing preview for this exact revision.
+      if (!existsSync(previewPath)) {
+        // Render to a temp file first, then transcode down to 640px/crf32/veryfast
+        // for fast preview playback.
+        const fullTemp = resolve(getWorkspace(), `preview-tmp-${randomBytes(4).toString('hex')}.mp4`);
+        const fullPlan = compileExport(comp, media, fullTemp);
+        await runPlan(fullPlan);
+        // Re-encode the full render at low quality for fast preview playback.
+        await runFfmpeg([
+          '-i', fullTemp,
+          '-vf', 'scale=640:-2',
+          '-c:v', 'libx264',
+          '-crf', '32',
+          '-preset', 'veryfast',
+          '-c:a', 'aac',
+          '-b:a', '96k',
+          '-movflags', '+faststart',
+          '-y',
+          previewPath,
+        ]);
+        await unlink(fullTemp).catch(() => {});
+      }
+      const entry = await appendOp({
+        tool: 'timeline_preview',
+        args: { timeline, rev: comp.rev },
+        result: { path: previewPath, durationSec: 0 },
+      });
+      return c.json({ id: entry.id, output: previewPath });
+    } catch (err) {
+      if (isTimelineError(err)) throw err;
+      if (err instanceof WorkspaceBoundaryError) return c.json({ error: err.message }, 403);
+      if (err instanceof CompileError) return c.json({ error: err.message }, 422);
       const message = err instanceof Error ? err.message : String(err);
       return c.json({ error: message }, 503);
     }
@@ -1045,10 +1172,10 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
     );
   }
 
-  const server = serve({ fetch: app.fetch, hostname: '127.0.0.1', port });
-  const url = `http://127.0.0.1:${port}`;
+  const server = serve({ fetch: app.fetch, hostname: host, port });
+  const url = `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${port}`;
 
-  if (options.openBrowser !== false) {
+  if (options.openBrowser !== false && !isCloudBind) {
     // Don't block server startup on browser-open failures (e.g. headless env).
     open(url).catch(() => undefined);
   }

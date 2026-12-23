@@ -533,6 +533,12 @@ body,
   gap: 0.5rem;
 }
 
+.ai-status-group {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
 .prompt-panel-header h2 {
   margin: 0;
   font-size: 0.98rem;
@@ -647,8 +653,10 @@ body,
   font-size: 0.7rem;
   color: var(--text-2);
   background: var(--bg-3);
-  padding: 0.12rem 0.45rem;
+  padding: 0.14rem 0.5rem;
   border-radius: var(--r-pill);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .turn-verbs {
@@ -741,33 +749,33 @@ body,
 
 @media (max-width: 960px) {
   .app {
-    height: auto;
-    min-height: 100dvh;
-  }
-
-  .topbar {
-    position: sticky;
-    top: 0;
-    z-index: 20;
+    height: 100dvh;
+    overflow: hidden;
   }
 
   .workspace {
     grid-template-columns: 1fr;
-    grid-template-rows: auto auto;
-    padding: 0.75rem;
-    gap: 0.75rem;
+    grid-template-rows: auto minmax(0, 1fr);
+    padding: 0.65rem;
+    gap: 0.65rem;
+    overflow: hidden;
+  }
+
+  .stage-pane {
+    padding: 0.65rem;
+    gap: 0.5rem;
   }
 
   .stage-frame {
     flex: 0 0 auto;
-    aspect-ratio: 16 / 9;
-    height: auto;
-    max-height: 44vh;
-    min-height: 190px;
+    height: 28dvh;
+    min-height: 165px;
+    max-height: 280px;
   }
 
   .prompt-panel {
-    min-height: 360px;
+    min-height: 0;
+    overflow: hidden;
   }
 }
 
@@ -775,8 +783,8 @@ body,
   .topbar {
     flex-direction: column;
     align-items: stretch;
-    padding: 0.65rem 0.85rem;
-    gap: 0.5rem;
+    padding: 0.55rem 0.75rem;
+    gap: 0.45rem;
   }
 
   .topbar-actions {
@@ -785,23 +793,24 @@ body,
 
   .topbar-actions .btn-primary,
   .topbar-actions .btn-ghost {
-    padding: 0.42rem 0.65rem;
-    font-size: 0.8rem;
+    padding: 0.38rem 0.6rem;
+    font-size: 0.78rem;
   }
 
   .workspace {
-    padding: 0.5rem;
-    gap: 0.6rem;
+    padding: 0.45rem;
+    gap: 0.45rem;
   }
 
   .stage-pane {
-    padding: 0.65rem;
+    padding: 0.55rem;
+    gap: 0.4rem;
   }
 
   .stage-frame {
-    aspect-ratio: 16 / 9;
-    max-height: 36vh;
-    min-height: 170px;
+    height: 23dvh;
+    min-height: 145px;
+    max-height: 220px;
   }
 
   .clip-name {
@@ -809,18 +818,296 @@ body,
   }
 
   .prompt-panel-header {
-    padding: 0.7rem 0.8rem 0.55rem;
+    padding: 0.55rem 0.75rem 0.45rem;
   }
 
   .prompt-feed {
-    padding: 0.7rem 0.8rem;
+    padding: 0.6rem 0.75rem;
   }
 
   .quick-chips {
-    padding: 0.5rem 0.8rem 0.15rem;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding: 0.45rem 0.75rem 0.55rem;
   }
 
   .prompt-composer {
-    padding: 0.5rem 0.8rem 0.75rem;
+    padding: 0.45rem 0.75rem 0.6rem;
   }
+}
+
+/* ─── Stage progress bar ─────────────────────────────────────────────── */
+
+.stage-progress {
+  display: flex;
+  align-items: center;
+  gap: 0;
+  padding: 0.65rem 1rem 0;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-1);
+}
+
+.stage-step {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+  flex: 1;
+  position: relative;
+  padding-bottom: 0.6rem;
+}
+
+.stage-step::after {
+  content: '';
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--border);
+  border-radius: 1px;
+}
+
+.stage-step.done::after {
+  background: var(--accent);
+}
+
+.stage-step.active::after {
+  background: var(--accent-hi);
+}
+
+.stage-dot {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  font-size: 0.65rem;
+  font-weight: 700;
+  background: var(--bg-3);
+  border: 1.5px solid var(--border-2);
+  color: var(--text-3);
+  transition: background 200ms, border-color 200ms, color 200ms;
+}
+
+.stage-step.done .stage-dot {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #140b04;
+}
+
+.stage-step.active .stage-dot {
+  background: var(--accent-soft);
+  border-color: var(--accent-hi);
+  color: var(--accent-hi);
+}
+
+.stage-label {
+  font-size: 0.68rem;
+  font-weight: 500;
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: color 200ms;
+}
+
+.stage-step.active .stage-label {
+  color: var(--accent-hi);
+}
+
+.stage-step.done .stage-label {
+  color: var(--text-2);
+}
+
+/* ─── Prompt empty state ─────────────────────────────────────────────── */
+
+.prompt-empty {
+  margin: auto 0;
+  padding: 1.25rem;
+  border-radius: var(--r);
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: 0.86rem;
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.prompt-stage-icon {
+  font-size: 1.4rem;
+  margin-bottom: 0.1rem;
+  opacity: 0.6;
+}
+
+.prompt-empty strong {
+  color: var(--text);
+  font-size: 0.9rem;
+}
+
+.prompt-empty p {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 0.84rem;
+}
+
+.prompt-examples {
+  margin: 0.4rem 0 0;
+  padding-left: 1.1rem;
+  color: var(--text-3);
+  font-size: 0.82rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+/* ─── Turn result states ─────────────────────────────────────────────── */
+
+.turn-result--warn {
+  border-color: rgba(245, 158, 11, 0.35);
+  background: rgba(245, 158, 11, 0.06);
+}
+
+.turn-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  font-size: 0.82rem;
+  color: #ffd5d4;
+  background: var(--danger-soft);
+  border-radius: var(--r-sm);
+  padding: 0.5rem 0.7rem;
+}
+
+.turn-error-icon {
+  flex: 0 0 auto;
+  margin-top: 0.05rem;
+}
+
+.turn-badge--gemini {
+  color: var(--accent-hi);
+  background: var(--accent-soft);
+  border: 1px solid rgba(249, 115, 22, 0.35);
+}
+
+.turn-applied {
+  font-size: 0.78rem;
+  color: #86efac;
+  background: rgba(134, 239, 172, 0.1);
+  border: 1px solid rgba(134, 239, 172, 0.25);
+  border-radius: var(--r-sm);
+  padding: 0.3rem 0.55rem;
+}
+
+/* ─── Thinking / loading indicator ──────────────────────────────────── */
+
+.turn-thinking {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.4rem 0.6rem;
+  align-self: flex-start;
+}
+
+.thinking-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent-hi);
+  opacity: 0.4;
+  animation: thinking-pulse 1.2s ease-in-out infinite;
+}
+
+.thinking-dot:nth-child(2) {
+  animation-delay: 0.2s;
+}
+
+.thinking-dot:nth-child(3) {
+  animation-delay: 0.4s;
+}
+
+@keyframes thinking-pulse {
+  0%, 80%, 100% { opacity: 0.25; transform: scale(0.85); }
+  40% { opacity: 1; transform: scale(1.15); }
+}
+
+/* ─── Quick preview render ───────────────────────────────────────────── */
+
+.toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.btn-preview-render {
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--accent-hi);
+  background: var(--accent-soft);
+  border: 1px solid rgba(249, 115, 22, 0.45);
+  border-radius: var(--r-pill);
+  padding: 0.3rem 0.8rem;
+  cursor: pointer;
+  user-select: none;
+  transition: background 120ms, border-color 120ms;
+}
+
+.btn-preview-render:hover:not(:disabled) {
+  background: rgba(249, 115, 22, 0.25);
+  border-color: var(--accent-hi);
+}
+
+.btn-preview-render:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.mode-tab--preview {
+  color: var(--accent-hi);
+}
+
+.preview-render-note {
+  background: rgba(249, 115, 22, 0.08);
+  border-color: rgba(249, 115, 22, 0.25);
+}
+
+/* ─── Watch preview button inside turn result ────────────────────────── */
+
+.turn-applied {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.78rem;
+  color: #86efac;
+  background: rgba(134, 239, 172, 0.1);
+  border: 1px solid rgba(134, 239, 172, 0.25);
+  border-radius: var(--r-sm);
+  padding: 0.3rem 0.35rem 0.3rem 0.55rem;
+}
+
+.btn-watch-preview {
+  font: inherit;
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: #140b04;
+  background: #86efac;
+  border: none;
+  border-radius: var(--r-pill);
+  padding: 0.22rem 0.65rem;
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition: background 120ms;
+}
+
+.btn-watch-preview:hover:not(:disabled) {
+  background: #4ade80;
+}
+
+.btn-watch-preview:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }

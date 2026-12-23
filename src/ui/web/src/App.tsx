@@ -51,10 +51,13 @@ export function App() {
   const [uploading, setUploading] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportedOpId, setExportedOpId] = useState<string | null>(null);
-  const [stageMode, setStageMode] = useState<'play' | 'preview' | 'rendered'>('play');
+  const [previewRendering, setPreviewRendering] = useState(false);
+  const [previewOpId, setPreviewOpId] = useState<string | null>(null);
+  const [stageMode, setStageMode] = useState<'play' | 'preview' | 'preview-video' | 'rendered'>('play');
   const [videoError, setVideoError] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [geminiConfigured, setGeminiConfigured] = useState<boolean | null>(null);
+  const [whisperConfigured, setWhisperConfigured] = useState<boolean | null>(null);
   const [historyState, setHistoryState] = useState<{ canUndo: boolean; canRedo: boolean }>({
     canUndo: false,
     canRedo: false,
@@ -66,10 +69,17 @@ export function App() {
 
   useEffect(() => {
     fetch('/api/prompt/status')
-      .then((r) => (r.ok ? (r.json() as Promise<{ geminiConfigured?: boolean }>) : null))
+      .then((r) =>
+        r.ok
+          ? (r.json() as Promise<{ geminiConfigured?: boolean; whisperConfigured?: boolean }>)
+          : null,
+      )
       .then((data) => {
         if (data && typeof data.geminiConfigured === 'boolean') {
           setGeminiConfigured(data.geminiConfigured);
+        }
+        if (data && typeof data.whisperConfigured === 'boolean') {
+          setWhisperConfigured(data.whisperConfigured);
         }
       })
       .catch(() => {
@@ -265,6 +275,7 @@ export function App() {
       ]);
       await Promise.all([refreshTimeline(), refreshSession()]);
       setExportedOpId(null);
+      setPreviewOpId(null); // new edits invalidate the old preview
       setStageMode('preview');
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -300,6 +311,29 @@ export function App() {
       setStageMode('preview');
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handlePreviewRender(): Promise<void> {
+    setPreviewRendering(true);
+    setBannerError(null);
+    try {
+      const res = await fetch(withTimeline('/api/timeline/preview-render', timeline), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      const json = (await res.json()) as { id?: string; error?: string };
+      if (!res.ok || !json.id) {
+        throw new Error(json.error ?? `Preview render failed (HTTP ${res.status})`);
+      }
+      setPreviewOpId(json.id);
+      setStageMode('preview-video');
+      await refreshSession();
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPreviewRendering(false);
     }
   }
 
@@ -475,28 +509,51 @@ export function App() {
                     type="button"
                     className={`mode-tab ${stageMode === 'preview' ? 'active' : ''}`}
                     onClick={() => setStageMode('preview')}
+                    title="Scrub through frames of the edited timeline"
                   >
-                    Edit preview
+                    Frame scrub
                   </button>
+                  {previewOpId ? (
+                    <button
+                      type="button"
+                      className={`mode-tab mode-tab--preview ${stageMode === 'preview-video' ? 'active' : ''}`}
+                      onClick={() => setStageMode('preview-video')}
+                    >
+                      ▶ Watch edit
+                    </button>
+                  ) : null}
                   {exportedOpId ? (
                     <button
                       type="button"
                       className={`mode-tab ${stageMode === 'rendered' ? 'active' : ''}`}
                       onClick={() => setStageMode('rendered')}
                     >
-                      Rendered MP4
+                      Final MP4
                     </button>
                   ) : null}
                 </div>
-                {exportedOpId ? (
-                  <a
-                    className="download-link"
-                    href={`/api/output/${encodeURIComponent(exportedOpId)}`}
-                    download
-                  >
-                    Download MP4
-                  </a>
-                ) : null}
+                <div className="toolbar-right">
+                  {!previewOpId && mediaClips.length > 0 ? (
+                    <button
+                      type="button"
+                      className="btn-preview-render"
+                      onClick={() => void handlePreviewRender()}
+                      disabled={previewRendering || busy}
+                      title="Render a fast low-quality preview you can watch"
+                    >
+                      {previewRendering ? '⏳ Rendering…' : '▶ Quick preview'}
+                    </button>
+                  ) : null}
+                  {exportedOpId ? (
+                    <a
+                      className="download-link"
+                      href={`/api/output/${encodeURIComponent(exportedOpId)}`}
+                      download
+                    >
+                      Download MP4
+                    </a>
+                  ) : null}
+                </div>
               </div>
 
               <div className="stage-frame">
@@ -507,6 +564,15 @@ export function App() {
                     src={`/api/output/${encodeURIComponent(exportedOpId)}`}
                     controls
                     playsInline
+                  />
+                ) : stageMode === 'preview-video' && previewOpId ? (
+                  <video
+                    key={previewOpId}
+                    className="rendered-video"
+                    src={`/api/output/${encodeURIComponent(previewOpId)}`}
+                    controls
+                    playsInline
+                    autoPlay
                   />
                 ) : stageMode === 'play' && activeClip ? (
                   activeClipIsImage ? (
@@ -567,6 +633,12 @@ export function App() {
                     aria-label="Timeline playhead"
                   />
                   <span className="scrubber-time">{formatSec(totalDuration)}</span>
+                </div>
+              ) : null}
+
+              {previewRendering ? (
+                <div className="export-status-note preview-render-note">
+                  ⏳ Rendering a quick preview of {formatSec(totalDuration)} — this takes a minute, then you can watch it…
                 </div>
               ) : null}
 
@@ -642,7 +714,11 @@ export function App() {
           busy={busy}
           hasMedia={mediaClips.length > 0}
           geminiConfigured={geminiConfigured}
+          whisperConfigured={whisperConfigured}
+          exported={exportedOpId !== null}
+          previewRendering={previewRendering}
           onSubmitPrompt={handlePromptSubmit}
+          onPreviewRender={handlePreviewRender}
         />
       </main>
     </div>

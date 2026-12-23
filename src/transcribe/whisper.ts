@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { execa } from 'execa';
 import { z } from 'zod';
 import { envSetting, findSystemBinary, type SystemLookup } from '../system-binary.js';
@@ -39,6 +40,22 @@ export interface WhisperSetup {
   model: string;
 }
 
+function defaultWindowsWhisperBinary(): string | undefined {
+  if (process.platform !== 'win32' || process.env.VITEST) return undefined;
+  const localAppData = process.env.LOCALAPPDATA;
+  if (!localAppData) return undefined;
+  const candidate = join(localAppData, 'whisper-cpp', 'Release', 'whisper-cli.exe');
+  return existsSync(candidate) ? candidate : undefined;
+}
+
+function defaultWindowsWhisperModel(): string | undefined {
+  if (process.platform !== 'win32' || process.env.VITEST) return undefined;
+  const localAppData = process.env.LOCALAPPDATA;
+  if (!localAppData) return undefined;
+  const candidate = join(localAppData, 'whisper-cpp', 'ggml-base.en.bin');
+  return existsSync(candidate) ? candidate : undefined;
+}
+
 /** The whisper.cpp CLI: `MAKEMYCLIP_WHISPER_PATH`, else an installed `whisper-cli`. */
 export function whisperBinary(lookup: SystemLookup = {}): {
   path: string;
@@ -46,17 +63,32 @@ export function whisperBinary(lookup: SystemLookup = {}): {
 } {
   const explicit = envSetting(WHISPER_PATH_ENV, lookup.env);
   if (explicit !== undefined) return { path: explicit, source: 'env' };
+  const winFallback = defaultWindowsWhisperBinary();
+  if (winFallback) return { path: winFallback, source: 'env' };
   return { path: findSystemBinary('whisper-cli', lookup), source: 'system' };
 }
 
 /** Locate whisper.cpp and a model: an explicit model path, then the env vars. */
 export function resolveWhisper(model?: string): WhisperSetup {
-  const modelPath = model ?? process.env[WHISPER_MODEL_ENV];
+  const modelPath = model ?? process.env[WHISPER_MODEL_ENV] ?? defaultWindowsWhisperModel();
   if (!modelPath) throw new TranscriptionUnavailableError('No whisper model is configured.');
   if (!existsSync(modelPath)) {
     throw new TranscriptionUnavailableError(`The whisper model ${modelPath} does not exist.`);
   }
   return { binary: whisperBinary().path, model: modelPath };
+}
+
+/** True when a whisper model exists and a whisper-cli binary is configured or on PATH. */
+export function isWhisperConfigured(): boolean {
+  try {
+    const setup = resolveWhisper();
+    if (envSetting(WHISPER_PATH_ENV) !== undefined || defaultWindowsWhisperBinary() !== undefined) {
+      return existsSync(setup.binary);
+    }
+    return Boolean(setup.binary);
+  } catch {
+    return false;
+  }
 }
 
 export interface WhisperArgs {

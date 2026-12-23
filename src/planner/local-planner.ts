@@ -52,10 +52,72 @@ export function planLocally(prompt: string, ctx: PlannerContext): PromptPlanResu
   const warnings: string[] = [];
   const mediaClips = getMediaClips(ctx);
 
-  if (/\b(captions?|subtitles?|transcripts?|retakes?|fillers?|um+|uh+)\b/.test(lower)) {
+  const wantsCaptions = /\b(captions?|subtitles?)\b/.test(lower);
+  const wantsRetakes = /\b(retakes?|repeated\s*takes?|stumbles?)\b/.test(lower);
+  const wantsWordCut = /\b(filler|um+|uh+|cut\s+words?|remove\s+words?)\b/.test(lower);
+
+  if ((wantsCaptions || wantsRetakes || wantsWordCut) && !ctx.whisperConfigured) {
     warnings.push(
       'Captions, word cuts, and retake removal require Whisper transcription, which is not configured yet.',
     );
+  }
+
+  if (ctx.whisperConfigured) {
+    if (wantsRetakes) {
+      if (mediaClips.length === 0) {
+        warnings.push('Import a video clip first before removing retakes.');
+      } else {
+        for (const clip of mediaClips) {
+          verbs.push({ verb: 'remove_retakes', clipId: clip.id });
+        }
+        summaryParts.push(
+          `Remove repeated takes from ${mediaClips.length} clip${mediaClips.length > 1 ? 's' : ''}`,
+        );
+      }
+    }
+
+    if (wantsCaptions) {
+      if (mediaClips.length === 0) {
+        warnings.push('Import a video clip first before adding captions.');
+      } else {
+        const style = /\bbold[\s-]*yellow\b|\byellow\b/.test(lower)
+          ? ('bold-yellow' as const)
+          : /\bclean[\s-]*box\b|\bbox\b/.test(lower)
+            ? ('clean-box' as const)
+            : /\bword[\s-]*highlight\b|\bhighlight\b/.test(lower)
+              ? ('word-highlight' as const)
+              : /\bsentence[\s-]*highlight\b/.test(lower)
+                ? ('sentence-highlight' as const)
+                : /\bword[\s-]*box\b|\bpurple\b/.test(lower)
+                  ? ('word-box' as const)
+                  : /\bone[\s-]*word\b|\bpop\b/.test(lower)
+                    ? ('one-word' as const)
+                    : undefined;
+        verbs.push(style ? { verb: 'caption_speech', style } : { verb: 'caption_speech' });
+        summaryParts.push(style ? `Add ${style} captions` : 'Add speech captions');
+      }
+    }
+
+    if (wantsWordCut && ctx.transcriptSummary) {
+      const fillerMatches = ctx.transcriptSummary.words.filter((w) =>
+        /^(um+|uh+|erm+|ah+)$/i.test(w.text.replace(/[^a-z]/gi, '')),
+      );
+      if (fillerMatches.length > 0) {
+        // Cut from highest word index down so earlier indices remain valid.
+        for (const w of [...fillerMatches].sort((a, b) => b.index - a.index)) {
+          verbs.push({
+            verb: 'cut_words',
+            clipId: ctx.transcriptSummary.clipId,
+            fromIndex: w.index,
+            toIndex: w.index,
+            transcriptId: ctx.transcriptSummary.transcriptId,
+          });
+        }
+        summaryParts.push(`Cut ${fillerMatches.length} filler word(s)`);
+      } else {
+        warnings.push('No "um/uh" filler words were detected in the transcript.');
+      }
+    }
   }
 
   const wantsTalkingHead = /\btalking[\s-]?head\b|\bpodcast\b|\bclean\s*up\b/.test(lower);
@@ -157,7 +219,7 @@ export function planLocally(prompt: string, ctx: PlannerContext): PromptPlanResu
     summaryParts.push(`Reframe to ${aspect} (${fit})`);
   }
 
-  // Loudness normalization
+  // Loudness normalization — only when explicitly requested
   const lufsMatch = lower.match(/(?:loudness|lufs|normalize).*?(-?\d+(?:\.\d+)?)/);
   if (lufsMatch) {
     const targetLufs = Number(lufsMatch[1]);
@@ -165,18 +227,17 @@ export function planLocally(prompt: string, ctx: PlannerContext): PromptPlanResu
       verbs.push({ verb: 'set_loudness', targetLufs });
       summaryParts.push(`Set loudness to ${targetLufs} LUFS`);
     }
-  } else if (
-    wantsTalkingHead ||
-    /\bnormalize\b|\blevel\s+audio\b|\bloudness\b/.test(lower)
-  ) {
+  } else if (/\bnormalize\b|\blevel\s+audio\b|\bloudness\b/.test(lower)) {
+    // Only add loudness normalization when explicitly asked, not for generic cleanup
     verbs.push({ verb: 'set_loudness', targetLufs: -14 });
     summaryParts.push('Normalize audio to -14 LUFS');
   }
 
-  // Zoom / animation presets: "punch in 4 to 8" / "push in from 2 to 6" / "pull back 0 to 5"
+  // Zoom / animation presets: "punch in 4 to 8" / "push in from 2 to 6" / "pull back 0 to 5" / "add push-in animation"
   const zoomMatch = lower.match(
     /(punch[\s-]?in|push[\s-]?in|pull[\s-]?back|zoom\s*in)\s*(?:from\s*)?(\d+(?:\.\d+)?)\s*(?:s|sec)?\s*(?:to|-)\s*(\d+(?:\.\d+)?)\s*(?:s|sec)?/,
   );
+  const genericAnimMatch = lower.match(/\b(punch[\s-]?in|push[\s-]?in|pull[\s-]?back|zoom\s+animation|animate)\b/);
   if (zoomMatch) {
     const rawKind = zoomMatch[1] ?? 'punch-in';
     const preset: 'punch-in' | 'push-in' | 'pull-back' = rawKind.includes('push')
@@ -190,6 +251,60 @@ export function planLocally(prompt: string, ctx: PlannerContext): PromptPlanResu
       verbs.push({ verb: 'apply_preset', preset, fromSec, toSec });
       summaryParts.push(`Add ${preset} animation (${fromSec}s–${toSec}s)`);
     }
+  } else if (genericAnimMatch) {
+    const target =
+      (ctx.selectedClipId ? mediaClips.find((c) => c.id === ctx.selectedClipId) : undefined) ??
+      mediaClips[0];
+    if (!target) {
+      warnings.push('Import a video clip first before adding a zoom animation.');
+    } else {
+      const rawKind = genericAnimMatch[1] ?? 'push-in';
+      const preset: 'punch-in' | 'push-in' | 'pull-back' = rawKind.includes('punch')
+        ? 'punch-in'
+        : rawKind.includes('pull')
+          ? 'pull-back'
+          : 'push-in';
+      const fromSec = Number(target.startSec.toFixed(2));
+      const toSec = Number((target.startSec + Math.min(4, clipDuration(target))).toFixed(2));
+      if (toSec > fromSec) {
+        verbs.push({ verb: 'apply_preset', preset, fromSec, toSec });
+        summaryParts.push(`Add ${preset} animation (${fromSec}s–${toSec}s)`);
+      }
+    }
+  }
+
+  // Transitions between clips: "add fade transition", "dissolve between clips", "slide left"
+  if (/\b(transition|crossfade|dissolve|wipe\s*left|wipe\s*right|slide\s*left|slide\s*right|circle\s*open|circle\s*close)\b/.test(lower)) {
+    if (mediaClips.length < 2) {
+      warnings.push('Transitions require at least 2 clips on the timeline (try splitting a clip or adding another video).');
+    } else {
+      const kind = /\bdissolve\b/.test(lower)
+        ? ('dissolve' as const)
+        : /\bwipe\s*left\b/.test(lower)
+          ? ('wipeleft' as const)
+          : /\bwipe\s*right\b/.test(lower)
+            ? ('wiperight' as const)
+            : /\bslide\s*left\b/.test(lower)
+              ? ('slideleft' as const)
+              : /\bslide\s*right\b/.test(lower)
+                ? ('slideright' as const)
+                : /\bcircle\s*open\b/.test(lower)
+                  ? ('circleopen' as const)
+                  : /\bcircle\s*close\b/.test(lower)
+                    ? ('circleclose' as const)
+                    : /\bfade\s*black\b/.test(lower)
+                      ? ('fadeblack' as const)
+                      : ('fade' as const);
+      const durMatch = lower.match(/\b(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)\b/);
+      const durationSec = durMatch ? Math.min(10, Math.max(0.2, Number(durMatch[1]))) : 0.8;
+      for (let i = 0; i < mediaClips.length - 1; i++) {
+        const clip = mediaClips[i];
+        if (clip) {
+          verbs.push({ verb: 'transition', afterClipId: clip.id, kind, durationSec });
+        }
+      }
+      summaryParts.push(`Add ${kind} transition (${durationSec}s)`);
+    }
   }
 
   // Brightness / contrast / saturation
@@ -198,26 +313,94 @@ export function planLocally(prompt: string, ctx: PlannerContext): PromptPlanResu
   const wantsContrast = /\bcontrast\b|\bcrisp\b|\bpunchy\b/.test(lower);
   const wantsSaturation = /\bsaturat(e|ion)\b|\bvibrant\b|\bcolor(ful)?\b/.test(lower);
   const wantsGrayscale = /\bblack\s*(and|&)\s*white\b|\bgrayscale\b|\bb&w\b/.test(lower);
+  const wantsCinematic = /\bcinematic\b|\bfilm\s*look\b|\bwarm(er)?\s*tone/.test(lower);
 
-  if (wantsBrighter || wantsDarker || wantsContrast || wantsSaturation || wantsGrayscale) {
+  if (wantsCinematic) {
+    // Cinematic = slightly darker, higher contrast, warmer (slight saturation boost)
+    if (mediaClips.length === 0) {
+      warnings.push('Import a video clip first before applying a colour grade.');
+    } else {
+      for (const clip of mediaClips) {
+        verbs.push({ verb: 'adjust', clipId: clip.id, brightness: -0.05, contrast: 1.25, saturation: 1.1 });
+      }
+      summaryParts.push('Cinematic colour grade');
+    }
+  } else if (wantsBrighter || wantsDarker || wantsContrast || wantsSaturation || wantsGrayscale) {
     if (mediaClips.length === 0) {
       warnings.push('Import a video clip first before adjusting brightness or contrast.');
     } else {
       const brightness = wantsBrighter ? 0.12 : wantsDarker ? -0.12 : 0;
-      const contrast = wantsContrast ? 1.2 : 1;
-      const saturation = wantsGrayscale ? 0 : wantsSaturation ? 1.25 : 1;
+      const contrast = wantsContrast ? 1.25 : 1;
+      const saturation = wantsGrayscale ? 0 : wantsSaturation ? 1.2 : 1;
       const target =
         (ctx.selectedClipId ? mediaClips.find((c) => c.id === ctx.selectedClipId) : undefined) ??
         mediaClips[0];
       if (target) {
-        verbs.push({
-          verb: 'adjust',
-          clipId: target.id,
-          brightness,
-          contrast,
-          saturation,
-        });
-        summaryParts.push('Adjust brightness/contrast');
+        verbs.push({ verb: 'adjust', clipId: target.id, brightness, contrast, saturation });
+        summaryParts.push('Adjust colour');
+      }
+    }
+  }
+
+  // Speed: "speed up 1.5x" / "2x speed" / "slow motion 0.5x"
+  const speedMatch = lower.match(
+    /(?:speed(?:\s*up)?|slow(?:\s*down|\s*motion)?)\s*(?:to|by)?\s*(\d+(?:\.\d+)?)\s*x?\b|(\d+(?:\.\d+)?)\s*x\s*speed/,
+  );
+  if (speedMatch) {
+    const raw = Number(speedMatch[1] ?? speedMatch[2]);
+    if (raw >= 0.25 && raw <= 4) {
+      const target =
+        (ctx.selectedClipId ? mediaClips.find((c) => c.id === ctx.selectedClipId) : undefined) ??
+        mediaClips[0];
+      if (!target) {
+        warnings.push('Import a video clip first before changing speed.');
+      } else {
+        verbs.push({ verb: 'set_speed', clipId: target.id, factor: raw });
+        summaryParts.push(`Set playback speed to ${raw}x`);
+      }
+    }
+  }
+
+  // Volume / Mute: "mute" / "volume 50%" / "volume 0.5"
+  const wantsMute = /\bmute\b|\bsilence\s+audio\b|\bno\s+sound\b/.test(lower);
+  const volPercentMatch = lower.match(/\bvolume\s*(?:to|at)?\s*(\d+)\s*%/);
+  const volGainMatch = lower.match(/\bvolume\s*(?:to|at)?\s*(\d+(?:\.\d+)?)\b/);
+  if (wantsMute || volPercentMatch || volGainMatch) {
+    const gain = wantsMute
+      ? 0
+      : volPercentMatch
+        ? Math.min(2, Math.max(0, Number(volPercentMatch[1]) / 100))
+        : Math.min(2, Math.max(0, Number(volGainMatch?.[1] ?? 1)));
+    const target =
+      (ctx.selectedClipId ? mediaClips.find((c) => c.id === ctx.selectedClipId) : undefined) ??
+      mediaClips[0];
+    if (!target) {
+      warnings.push('Import a video clip first before adjusting volume.');
+    } else {
+      verbs.push({ verb: 'set_volume', clipId: target.id, gain });
+      summaryParts.push(gain === 0 ? 'Mute clip audio' : `Set volume to ${Math.round(gain * 100)}%`);
+    }
+  }
+
+  // Fade in / Fade out: "fade in 1s" / "fade out 2s"
+  const fadeInMatch = lower.match(/\bfade\s*in(?:\s+(?:for|of))?(?:\s+(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)?)?/);
+  const fadeOutMatch = lower.match(/\bfade\s*out(?:\s+(?:for|of))?(?:\s+(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)?)?/);
+  if (fadeInMatch || fadeOutMatch) {
+    const target =
+      (ctx.selectedClipId ? mediaClips.find((c) => c.id === ctx.selectedClipId) : undefined) ??
+      mediaClips[0];
+    if (!target) {
+      warnings.push('Import a video clip first before adding fades.');
+    } else {
+      if (fadeInMatch) {
+        const dur = Math.min(10, Math.max(0.2, Number(fadeInMatch[1] ?? 1)));
+        verbs.push({ verb: 'add_fade', clipId: target.id, kind: 'in', durationSec: dur });
+        summaryParts.push(`Add ${dur}s fade-in`);
+      }
+      if (fadeOutMatch) {
+        const dur = Math.min(10, Math.max(0.2, Number(fadeOutMatch[1] ?? 1)));
+        verbs.push({ verb: 'add_fade', clipId: target.id, kind: 'out', durationSec: dur });
+        summaryParts.push(`Add ${dur}s fade-out`);
       }
     }
   }
@@ -229,19 +412,16 @@ export function planLocally(prompt: string, ctx: PlannerContext): PromptPlanResu
     const durMatch = lower.match(/\bfor\s+(\d+(?:\.\d+)?)\s*(?:s|sec)?/);
     const startSec = startMatch ? Number(startMatch[1]) : 0;
     const durationSec = durMatch ? Number(durMatch[1]) : 3;
-    verbs.push({
-      verb: 'add_text',
-      text: textMatch[1],
-      startSec,
-      durationSec,
-    });
+    verbs.push({ verb: 'add_text', text: textMatch[1], startSec, durationSec });
     summaryParts.push(`Add text "${textMatch[1]}"`);
   }
 
   if (verbs.length === 0 && warnings.length === 0) {
     const totalDur = compositionDuration(ctx.composition).toFixed(1);
     warnings.push(
-      `Could not match a local edit rule for that prompt (timeline has ${mediaClips.length} media clip(s), ${totalDur}s total). Try "remove silences", "convert to 9:16", "trim 2 to 15s", "split at 8s", or "talking-head cleanup".`,
+      `Could not plan that edit locally (timeline has ${mediaClips.length} clip(s), ${totalDur}s). ` +
+      `Try: "remove silences", "convert to 9:16", "add a fade transition", "normalize audio", ` +
+      `"trim first 5 seconds", "split at 30s", "make it brighter", or "cinematic colour grade".`,
     );
   }
 
