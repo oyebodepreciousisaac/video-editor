@@ -296,14 +296,25 @@ export function planLocally(prompt: string, ctx: PlannerContext): PromptPlanResu
                       ? ('fadeblack' as const)
                       : ('fade' as const);
       const durMatch = lower.match(/\b(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)\b/);
-      const durationSec = durMatch ? Math.min(10, Math.max(0.2, Number(durMatch[1]))) : 0.8;
+      const requestedDur = durMatch ? Math.min(10, Math.max(0.2, Number(durMatch[1]))) : 0.5;
+      let addedCount = 0;
       for (let i = 0; i < mediaClips.length - 1; i++) {
         const clip = mediaClips[i];
-        if (clip) {
-          verbs.push({ verb: 'transition', afterClipId: clip.id, kind, durationSec });
-        }
+        const next = mediaClips[i + 1];
+        if (!clip || !next) continue;
+        // Transition must be shorter than both adjacent clips — use the smaller
+        // of the two, capped at the requested duration, with a small safety margin.
+        const maxSafe = Math.min(clipDuration(clip), clipDuration(next)) * 0.45;
+        if (maxSafe < 0.1) continue; // clip is too short — skip silently
+        const durationSec = Math.min(requestedDur, maxSafe);
+        verbs.push({ verb: 'transition', afterClipId: clip.id, kind, durationSec: Number(durationSec.toFixed(2)) });
+        addedCount++;
       }
-      summaryParts.push(`Add ${kind} transition (${durationSec}s)`);
+      if (addedCount > 0) {
+        summaryParts.push(`Add ${kind} transition between ${addedCount} cut${addedCount === 1 ? '' : 's'}`);
+      } else {
+        warnings.push('All clips are too short for a transition after silence removal. Try a shorter duration, e.g. "0.2s fade".');
+      }
     }
   }
 

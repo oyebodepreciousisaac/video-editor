@@ -654,14 +654,16 @@ export function App() {
                 {mediaClips.length > 8 ? (
                   <div className="clip-summary-bar">
                     <span>
-                      {mediaClips.length} segments on timeline ({formatSec(totalDuration)})
+                      {mediaClips.length} clips on timeline
+                      <span className="clip-summary-hint"> — silence removal splits the video into many short pieces</span>
+                      {' '}({formatSec(totalDuration)})
                     </span>
                     <button
                       type="button"
                       className="btn-ghost clip-toggle-btn"
                       onClick={() => setShowAllClips((v) => !v)}
                     >
-                      {showAllClips ? 'Hide segments' : 'Show segments'}
+                      {showAllClips ? 'Hide clips' : 'Show clips'}
                     </button>
                   </div>
                 ) : null}

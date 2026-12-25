@@ -1111,3 +1111,9 @@ body,
   opacity: 0.5;
   cursor: not-allowed;
 }
+
+/* ─── Clip strip hint ────────────────────────────────────────────────── */
+.clip-summary-hint {
+  color: var(--text-3);
+  font-size: 0.72rem;
+}

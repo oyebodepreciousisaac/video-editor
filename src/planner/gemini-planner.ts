@@ -81,6 +81,7 @@ function buildSystemInstruction(ctx: PlannerContext): string {
     '- Never use set_framing as a workaround for sharpness, denoise, or color filters; if an effect is not in the allowed verbs list, explain it in warnings instead.',
     '- "Talking-head cleanup" means ONLY remove_silence, nothing else.',
     '- "Make it professional" or "clean it up" means ONLY remove_silence unless the user specifically names another operation.',
+    '- For transitions: after silence removal clips can be very short (< 1s). Always use durationSec: 0.3 or less for transitions on timelines with many clips. Never exceed 0.5s.',
     `Current timeline: ${ctx.composition.width}x${ctx.composition.height} @ ${ctx.composition.fps}fps, total ${compositionDuration(ctx.composition).toFixed(2)}s, fit=${ctx.composition.fit}.${ctx.selectedClipId ? ` Selected clipId: ${ctx.selectedClipId}.` : ''}`,
     `Clips: ${JSON.stringify(clipsSummary)}`,
     ...(transcriptLine ? [transcriptLine] : []),

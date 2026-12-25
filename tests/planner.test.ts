@@ -85,7 +85,7 @@ describe('local prompt planner', () => {
     });
     const transPlan = planLocally('add dissolve transition between clips', ctx);
     expect(transPlan.verbs).toEqual([
-      { verb: 'transition', afterClipId: 'clip-1', kind: 'dissolve', durationSec: 0.8 },
+      { verb: 'transition', afterClipId: 'clip-1', kind: 'dissolve', durationSec: 0.5 },
     ]);
 
     const animPlan = planLocally('add push-in animation', makeContextWithClip());
